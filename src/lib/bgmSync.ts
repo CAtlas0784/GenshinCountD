@@ -41,7 +41,10 @@ function seededShuffle(tracks: BgmTrackInfo[], cycleIdx: number, stageId: string
  */
 export function getStageAnchorMs(stageId: BgmStageId, targetMs: number): number {
   if (stageId === 'zero') {
-    return targetMs + (BGM_TRANSITION.enabled ? 4500 : 0);
+    const zeroBridgeMs = BGM_TRANSITION.enabled
+      ? Math.round(BGM_TRANSITION.zeroDurationSec * 1000)
+      : 0;
+    return targetMs + zeroBridgeMs;
   }
   const idx = BGM_STAGES.findIndex((r) => r.id === stageId);
   if (idx <= 0) {

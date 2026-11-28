@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react';
 import { FORCED_DISSOLVE, GLITCH_SCALE, SWEEP, TIME_SCALE, remainingMs } from '../../config';
+import { resolveBgmStageId } from '../../lib/bgm';
 import { sfx } from '../../lib/sfx';
 import { dissolveLevel, formatTimer, tensionLevel } from '../../lib/time';
 import {
@@ -159,6 +160,7 @@ export function StageCanvas({
     let nextDemoTickAt = 0;
     let colonPulse = 0;
     let wasPositive = remainingMs() > 0;
+    let lastDayStageId = resolveBgmStageId(remainingMs(), !wasPositive);
 
     let screenGlitch: ScreenGlitch | null = null;
     const climax: ClimaxState = { active: false, elapsed: 0, done: false, sfxPhase: 0 };
@@ -879,7 +881,10 @@ export function StageCanvas({
 
       if (!forceNoTransitions && displayText !== prevText) {
         const len = displayText.length;
-        const tension = tensionLevel(remainingMs());
+        const curRemMs = remainingMs();
+        const curZero = curRemMs <= 0;
+        const curStage = resolveBgmStageId(curRemMs, curZero);
+        const tension = tensionLevel(curRemMs);
         let changedDay = false;
         let changedHour = false;
         let hasSlice = false;
@@ -914,8 +919,10 @@ export function StageCanvas({
         }
         if (revealedRef.current && !reducedRef.current && !climax.active && displayText !== '00:00:00:00') {
           const nowMs = performance.now();
-          if (changedDay && nowMs >= nextDaySfxAt) {
-            sfx.playDayRollover(tension);
+          const isStageTransition = changedDay && curStage !== lastDayStageId;
+          if (changedDay && (nowMs >= nextDaySfxAt || (TIME_SCALE === 1 && isStageTransition))) {
+            if (isStageTransition) lastDayStageId = curStage;
+            sfx.playDayRollover(tension, isStageTransition);
             nextDaySfxAt = nowMs + (TIME_SCALE > 1 ? 2400 : 800);
             nextHourSfxAt = nowMs + (TIME_SCALE > 1 ? 950 : 800);
             if (!revealRef.current.active && !screenGlitch) {
@@ -929,6 +936,8 @@ export function StageCanvas({
             sfx.playDigitGlitch(tension);
             nextSliceSfxAt = nowMs + (TIME_SCALE > 1 ? 220 : 80);
           }
+        } else if (changedDay || curZero) {
+          lastDayStageId = curStage;
         }
         prevText = displayText;
         buildTopAnchorsForText(displayText);

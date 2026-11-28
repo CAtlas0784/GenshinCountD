@@ -1,5 +1,6 @@
 import {
   BGM,
+  BGM_STAGES,
   BGM_TRANSITION,
   DEFAULT_TARGET_MS,
   HAS_CUSTOM_TIME,
@@ -13,13 +14,14 @@ import {
   collectExportableBgmTracks,
   listAllBgmTracks,
   mergeTrackSettings,
+  resolveBgmStageId,
   resolveStagePlaylist,
   resolveTrackBounds,
   type BgmTrackInfo,
   type EffectiveTrackSettings,
   type ResolvedPlaylist,
 } from './bgm';
-import { resolveSyncedBgmTarget } from './bgmSync';
+import { getStageAnchorMs, resolveSyncedBgmTarget } from './bgmSync';
 import {
   getDevTargetOverrideMs,
   getEffectiveTargetMs,
@@ -30,6 +32,8 @@ import {
 } from './clockSync';
 import { formatBgmTracksTsBlock } from './trackFormat';
 import type { ScreenGlitchKind } from '../components/stage/glitchEngine';
+
+const GLOBAL_SFX_KEY = '__genshin73ActiveSfx';
 
 interface BgmVoice {
   src: AudioBufferSourceNode;
@@ -136,40 +140,58 @@ class SoundEngine {
   private stageTrackOrder: BgmTrackInfo[] = [];
   private stageTrackPos = 0;
   private activeVoice: BgmVoice | null = null;
+  private fadingVoices = new Set<BgmVoice>();
   private currentTrackMeta: BgmTrackInfo | null = null;
   private bgmPaused = false;
   private pausedAtSec = 0;
   private bgmEpoch = 0;
+  private bgmLoadingEpoch: number | null = null;
   private bgmDropTimer: number | null = null;
   private bgmPrewarmTimer: number | null = null;
   private bgmMonitorTimer: number | null = null;
   private pendingDropAt = 0;
   private lastStageSwitchAt = 0;
+  private lastSlowTransitionAt = 0;
+  private phaseBassEndsAt = 0;
+  private phaseDropTimer: number | null = null;
+  private phaseDropEpoch = 0;
+  private prewarmedStageId: BgmStageId | null = null;
   private stageRevealed = false;
   private tickParity = false;
   private muted = false;
   private unlocked = false;
+  private destroyed = false;
+  private suppressClockSync = false;
+  private unsubClockSync: (() => void) | null = null;
+  private readonly onGestureUnlock = () => {
+    if (!this.destroyed) this.unlock();
+  };
+  private readonly onVisibilityChange = () => {
+    if (!this.destroyed && document.visibilityState === 'visible') {
+      this.reconcileActiveSync();
+    }
+  };
   private listeners = new Set<() => void>();
 
   constructor() {
     if (typeof window !== 'undefined') {
+      const g = globalThis as unknown as Record<string, { destroy?: () => void } | undefined>;
+      const prev = g[GLOBAL_SFX_KEY];
+      if (prev && prev !== this && typeof prev.destroy === 'function') {
+        prev.destroy();
+      }
+      g[GLOBAL_SFX_KEY] = this;
+
       if (import.meta.env.DEV) {
         this.loadStudioOverrides();
         this.setupDevHmrSync();
       }
-      subscribeClockSync(() => this.reconcileActiveSync());
-      document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'visible') {
-          this.reconcileActiveSync();
-        }
-      });
+      this.unsubClockSync = subscribeClockSync(() => this.reconcileActiveSync());
+      document.addEventListener('visibilitychange', this.onVisibilityChange);
       this.tryAutoStart();
-      const unlockOnGesture = () => {
-        this.unlock();
-      };
-      window.addEventListener('pointerdown', unlockOnGesture, { passive: true });
-      window.addEventListener('keydown', unlockOnGesture, { passive: true });
-      window.addEventListener('touchstart', unlockOnGesture, { passive: true });
+      window.addEventListener('pointerdown', this.onGestureUnlock, { passive: true });
+      window.addEventListener('keydown', this.onGestureUnlock, { passive: true });
+      window.addEventListener('touchstart', this.onGestureUnlock, { passive: true });
     }
   }
 
@@ -424,7 +446,7 @@ class SoundEngine {
   }
 
   private ensureContext(): AudioContext | null {
-    if (typeof window === 'undefined') return null;
+    if (typeof window === 'undefined' || this.destroyed) return null;
     if (!this.ctx) {
       const AudioCtx =
         window.AudioContext ||
@@ -538,12 +560,15 @@ class SoundEngine {
   }
 
   unlock(): boolean {
+    if (this.destroyed) return false;
+    if (this.unlocked && this.ctx?.state === 'running') return true;
     const ctx = this.ensureContext();
     if (!ctx) return false;
     if (ctx.state === 'suspended') {
       void ctx
         .resume()
         .then(() => {
+          if (this.destroyed) return;
           this.unlocked = ctx.state === 'running';
           if (this.unlocked) this.maybeStartBgm();
           this.notify();
@@ -558,8 +583,14 @@ class SoundEngine {
   }
 
   setMuted(next: boolean) {
+    if (this.destroyed) return;
     this.muted = next;
-    if (!next) this.unlock();
+    if (next) {
+      this.stopFadingVoices();
+      this.cancelPendingPhaseBass();
+    } else {
+      this.unlock();
+    }
     if (this.master && this.ctx) {
       this.master.gain.setTargetAtTime(next ? 0 : 1, this.ctx.currentTime, 0.025);
     }
@@ -611,6 +642,7 @@ class SoundEngine {
   }
 
   private clearBgmTimers() {
+    this.bgmLoadingEpoch = null;
     if (this.bgmDropTimer !== null) {
       window.clearTimeout(this.bgmDropTimer);
       this.bgmDropTimer = null;
@@ -627,6 +659,7 @@ class SoundEngine {
 
   private cleanupVoice(voice: BgmVoice | null) {
     if (!voice) return;
+    this.fadingVoices.delete(voice);
     if (voice.stopTimer !== null) {
       window.clearTimeout(voice.stopTimer);
       voice.stopTimer = null;
@@ -647,6 +680,56 @@ class SoundEngine {
       voice.tailGain.disconnect();
     } catch {
       // ignore disconnect cleanup
+    }
+  }
+
+  private stopFadingVoices() {
+    for (const fv of Array.from(this.fadingVoices)) {
+      this.cleanupVoice(fv);
+    }
+    this.fadingVoices.clear();
+  }
+
+  private cancelPendingPhaseBass() {
+    this.phaseDropEpoch++;
+    if (this.phaseDropTimer !== null) {
+      window.clearTimeout(this.phaseDropTimer);
+      this.phaseDropTimer = null;
+    }
+    this.phaseBassEndsAt = 0;
+  }
+
+  destroy() {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    this.stopBgm();
+    this.unsubClockSync?.();
+    this.unsubClockSync = null;
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('pointerdown', this.onGestureUnlock);
+      window.removeEventListener('keydown', this.onGestureUnlock);
+      window.removeEventListener('touchstart', this.onGestureUnlock);
+      document.removeEventListener('visibilitychange', this.onVisibilityChange);
+    }
+    for (const tid of this.patchBroadcastTimers.values()) {
+      window.clearTimeout(tid);
+    }
+    this.patchBroadcastTimers.clear();
+    this.listeners.clear();
+    this.bgmCache.clear();
+    this.waveformCache.clear();
+    const ctx = this.ctx;
+    this.ctx = null;
+    this.master = null;
+    this.sfxBus = null;
+    this.bgmLevel = null;
+    this.transitionReverb = null;
+    this.dry = null;
+    this.wet = null;
+    this.bassBus = null;
+    this.subReverb = null;
+    if (ctx && ctx.state !== 'closed') {
+      void ctx.close().catch(() => {});
     }
   }
 
@@ -690,6 +773,9 @@ class SoundEngine {
     if (!expected || expected.inBridgeDelayMs > 0) return;
 
     if (expected.track.id !== av.track.id) {
+      this.cleanupVoice(this.activeVoice);
+      this.activeVoice = null;
+      this.stopFadingVoices();
       this.scheduleNextTrackPlayback(0);
       return;
     }
@@ -703,7 +789,16 @@ class SoundEngine {
   }
 
   private reconcileActiveSync() {
-    if (!this.activeVoice || this.bgmPaused || this.muted || this.ctx?.state !== 'running') return;
+    if (
+      this.destroyed ||
+      this.suppressClockSync ||
+      !this.activeVoice ||
+      this.bgmPaused ||
+      this.muted ||
+      this.ctx?.state !== 'running'
+    ) {
+      return;
+    }
     this.reconcileVoiceWithClock(this.activeVoice);
   }
 
@@ -803,6 +898,7 @@ class SoundEngine {
    * Performs a Tape-Stop Slow+Reverb + slowing clock echoes bridge when crossing between stage pools.
    */
   setMusicStage(stageId: BgmStageId, revealed: boolean, justCrossedZero = false) {
+    if (this.destroyed) return;
     this.timelineStageId = stageId;
     this.stageRevealed = revealed;
 
@@ -816,6 +912,7 @@ class SoundEngine {
     justCrossedZero: boolean,
     forceSlowTransition: boolean,
   ) {
+    if (this.destroyed) return;
     const nextPl = resolveStagePlaylist(effectiveStage);
 
     if (this.ctx && this.sfxBus) {
@@ -825,6 +922,8 @@ class SoundEngine {
     if (!nextPl) {
       this.bgmEpoch++;
       this.clearBgmTimers();
+      this.stopFadingVoices();
+      this.cancelPendingPhaseBass();
       this.cleanupVoice(this.activeVoice);
       this.activeVoice = null;
       this.stagePlaylist = null;
@@ -881,7 +980,12 @@ class SoundEngine {
     const oldVoice = this.activeVoice;
     this.activeVoice = null;
     this.bgmPaused = false;
+    this.prewarmedStageId = null;
     this.clearBgmTimers();
+    const remainingBassWait = Math.max(0, this.phaseBassEndsAt - nowMs);
+    const zeroBridgeMs = BGM_TRANSITION.enabled
+      ? Math.round(BGM_TRANSITION.zeroDurationSec * 1000)
+      : 0;
 
     if (oldVoice && BGM_TRANSITION.enabled && !this.muted) {
       const rapidDemoSwitch =
@@ -889,16 +993,22 @@ class SoundEngine {
       this.lastStageSwitchAt = nowMs;
 
       if (rapidDemoSwitch) {
+        this.stopFadingVoices();
         this.cleanupVoice(oldVoice);
-        this.scheduleNextTrackPlayback(0);
+        this.scheduleNextTrackPlayback(remainingBassWait, undefined, true);
       } else {
-        const waitMs = this.triggerSlowReverbTransition(oldVoice, justCrossedZero);
-        this.scheduleNextTrackPlayback(waitMs);
+        const waitMs = Math.max(
+          this.triggerSlowReverbTransition(oldVoice, justCrossedZero),
+          remainingBassWait,
+        );
+        this.scheduleNextTrackPlayback(waitMs, undefined, waitMs > 0);
       }
     } else {
+      this.stopFadingVoices();
       this.cleanupVoice(oldVoice);
       this.lastStageSwitchAt = nowMs;
-      this.scheduleNextTrackPlayback(justCrossedZero && BGM_TRANSITION.enabled ? 4500 : 0);
+      const waitMs = Math.max(justCrossedZero ? zeroBridgeMs : 0, remainingBassWait);
+      this.scheduleNextTrackPlayback(waitMs, undefined, waitMs > 0);
     }
     this.notify();
   }
@@ -907,50 +1017,83 @@ class SoundEngine {
    * Execute real-time Tape-Stop Slow+Reverb on the outgoing BGM voice + slowing echoed clock hits.
    */
   private triggerSlowReverbTransition(voice: BgmVoice, isZeroClimax: boolean): number {
+    this.stopFadingVoices();
     const ctx = this.ctx;
-    if (!ctx || ctx.state !== 'running') {
+    if (!ctx || ctx.state !== 'running' || this.destroyed) {
       this.cleanupVoice(voice);
       return 0;
     }
 
+    this.lastSlowTransitionAt = performance.now();
+    this.fadingVoices.add(voice);
+
     const t = ctx.currentTime;
-    const dur = Math.max(0.6, BGM_TRANSITION.durationSec);
+    const dur = Math.max(1.2, BGM_TRANSITION.durationSec);
     const minRate = Math.max(0.08, Math.min(0.85, BGM_TRANSITION.minPlaybackRate));
     const lowEnd = Math.max(180, BGM_TRANSITION.lowpassEndHz);
     const startRate = voice.rate;
     const startFilter = voice.filter.frequency.value || 18000;
     const startWet = voice.wetGain.gain.value || 0.0001;
-    const sendTarget =
-      Math.max(0.05, BGM_TRANSITION.reverbSend) * Math.max(0.15, this.targetBgmGain());
+    const sendTarget = Math.min(
+      1.5,
+      Math.max(0.05, BGM_TRANSITION.reverbSend) * Math.max(0.32, this.targetBgmGain()) * 1.15,
+    );
 
     voice.src.onended = null;
     voice.src.loop = false;
 
+    const slowDur = isZeroClimax ? 1.05 : Math.min(1.15, dur * 0.45);
     voice.src.playbackRate.cancelScheduledValues(t);
     voice.src.playbackRate.setValueAtTime(Math.max(0.1, startRate), t);
-    voice.src.playbackRate.exponentialRampToValueAtTime(minRate, t + dur * 0.62);
+    voice.src.playbackRate.exponentialRampToValueAtTime(minRate, t + slowDur * 0.66);
 
+    // Open overly tight track LPFs gently at onset so pitch bend remains unmistakable before darkening.
     voice.filter.frequency.cancelScheduledValues(t);
     voice.filter.frequency.setValueAtTime(Math.max(200, startFilter), t);
-    voice.filter.frequency.exponentialRampToValueAtTime(lowEnd, t + dur * 0.72);
+    if (startFilter < 2400) {
+      voice.filter.frequency.linearRampToValueAtTime(2400, t + 0.05);
+    }
+    voice.filter.frequency.exponentialRampToValueAtTime(
+      lowEnd,
+      t + (isZeroClimax ? 0.9 : slowDur * 0.86),
+    );
+
+    const wetEndSec = isZeroClimax ? 1.45 : Math.max(1.25, Math.min(dur - 0.68, slowDur * 1.48));
+    const curTail = Math.max(0.0001, voice.tailGain.gain.value);
 
     voice.dryGain.gain.cancelScheduledValues(t);
     voice.dryGain.gain.setValueAtTime(1, t);
-    voice.dryGain.gain.linearRampToValueAtTime(0.14, t + dur * 0.45);
-    voice.dryGain.gain.exponentialRampToValueAtTime(0.0001, t + dur * 1.05);
+    if (isZeroClimax) {
+      // Audible tape-stop plunge right into the 0.36-0.43s blackout silence vacuum.
+      voice.dryGain.gain.linearRampToValueAtTime(0.68, t + 0.34);
+      voice.dryGain.gain.linearRampToValueAtTime(0.06, t + 0.42);
+      voice.dryGain.gain.exponentialRampToValueAtTime(0.0001, t + 0.9);
+    } else {
+      voice.dryGain.gain.linearRampToValueAtTime(0.72, t + Math.min(0.45, slowDur * 0.45));
+      voice.dryGain.gain.linearRampToValueAtTime(0.22, t + Math.min(0.78, slowDur * 0.78));
+      voice.dryGain.gain.exponentialRampToValueAtTime(0.0001, t + Math.min(1.12, slowDur * 1.12));
+    }
 
     voice.wetGain.gain.cancelScheduledValues(t);
     voice.wetGain.gain.setValueAtTime(Math.max(0.0001, startWet), t);
-    voice.wetGain.gain.linearRampToValueAtTime(sendTarget, t + dur * 0.28);
-    voice.wetGain.gain.linearRampToValueAtTime(sendTarget * 0.8, t + dur * 0.78);
-    voice.wetGain.gain.exponentialRampToValueAtTime(0.0001, t + dur * 1.25);
+    voice.wetGain.gain.linearRampToValueAtTime(sendTarget, t + (isZeroClimax ? 0.25 : 0.22));
+    voice.wetGain.gain.linearRampToValueAtTime(
+      sendTarget * (isZeroClimax ? 0.72 : 0.85),
+      t + (isZeroClimax ? 0.8 : Math.min(0.9, wetEndSec * 0.6)),
+    );
+    voice.wetGain.gain.exponentialRampToValueAtTime(0.0001, t + wetEndSec);
 
     voice.tailGain.gain.cancelScheduledValues(t);
-    voice.tailGain.gain.setValueAtTime(Math.max(0.0001, voice.tailGain.gain.value), t);
-    voice.tailGain.gain.linearRampToValueAtTime(0.82, t + dur * 0.75);
-    voice.tailGain.gain.exponentialRampToValueAtTime(0.0001, t + dur * 1.25);
+    voice.tailGain.gain.setValueAtTime(curTail, t);
+    voice.tailGain.gain.linearRampToValueAtTime(Math.max(curTail, 0.96), t + 0.04);
+    if (!isZeroClimax) {
+      voice.tailGain.gain.linearRampToValueAtTime(0.88, t + Math.min(0.88, wetEndSec * 0.58));
+    }
+    voice.tailGain.gain.exponentialRampToValueAtTime(0.0001, t + Math.max(1.2, wetEndSec - 0.04));
 
-    const stopAtSec = dur * 1.32;
+    const stopAtSec = isZeroClimax
+      ? 1.55
+      : Math.min(dur - 0.58, Math.max(1.35, wetEndSec + 0.08));
     try {
       voice.src.stop(t + stopAtSec);
     } catch {
@@ -962,10 +1105,12 @@ class SoundEngine {
     }, stopAtSec * 1000 + 120);
 
     if (!isZeroClimax) {
-      this.scheduleSlowClockEchoes(t, dur);
+      this.scheduleSlowClockEchoes(t, Math.min(0.75, dur * 0.34));
     }
 
-    return isZeroClimax ? 4500 : dur * 1000;
+    return isZeroClimax
+      ? Math.round(BGM_TRANSITION.zeroDurationSec * 1000)
+      : Math.round(dur * 1000);
   }
 
   private scheduleSlowClockEchoes(t: number, dur: number) {
@@ -1015,6 +1160,8 @@ class SoundEngine {
   stopBgm() {
     this.bgmEpoch++;
     this.clearBgmTimers();
+    this.stopFadingVoices();
+    this.cancelPendingPhaseBass();
     this.cleanupVoice(this.activeVoice);
     this.activeVoice = null;
   }
@@ -1066,7 +1213,7 @@ class SoundEngine {
       if (!res.ok) return null;
       const arr = await res.arrayBuffer();
       const decoded = await ctx.decodeAudioData(arr);
-      if (this.bgmCache.size >= 2) {
+      if (this.bgmCache.size >= 3) {
         const oldestKey = this.bgmCache.keys().next().value;
         if (oldestKey) this.bgmCache.delete(oldestKey);
       }
@@ -1080,9 +1227,11 @@ class SoundEngine {
 
   private maybeStartBgm() {
     if (
+      !this.destroyed &&
       !this.muted &&
       !this.bgmPaused &&
       !this.activeVoice &&
+      this.bgmLoadingEpoch === null &&
       this.bgmDropTimer === null &&
       this.stagePlaylist &&
       this.stageTrackOrder.length > 0 &&
@@ -1093,12 +1242,17 @@ class SoundEngine {
     }
   }
 
-  private scheduleNextTrackPlayback(delayMs: number, explicitOffsetSec?: number) {
+  private scheduleNextTrackPlayback(
+    delayMs: number,
+    explicitOffsetSec?: number,
+    seamEntry = false,
+  ) {
     const pl = this.stagePlaylist;
-    if (!pl || this.stageTrackOrder.length === 0) return;
+    if (!pl || this.stageTrackOrder.length === 0 || this.destroyed) return;
 
     this.clearBgmTimers();
     const epoch = ++this.bgmEpoch;
+    this.bgmLoadingEpoch = epoch;
     const syncMode = explicitOffsetSec === undefined && this.isClockSyncActive();
     const activeTargetMs = getEffectiveTargetMs(DEFAULT_TARGET_MS);
     const syncTarget = syncMode
@@ -1118,13 +1272,15 @@ class SoundEngine {
     this.pendingDropAt = performance.now() + effectiveDelay;
 
     void this.fetchAndDecodeTrack(track.url).then((buf) => {
-      if (!buf || epoch !== this.bgmEpoch) return;
+      if (this.bgmLoadingEpoch === epoch) this.bgmLoadingEpoch = null;
+      if (this.destroyed || !buf || epoch !== this.bgmEpoch) return;
       this.runtimeDurations.set(track.id, buf.duration);
       this.notify();
       if (this.bgmPaused) return;
 
       const launchAligned = () => {
         if (epoch !== this.bgmEpoch || this.bgmPaused || this.muted) return;
+        const fadeMode: boolean | 'seam' = seamEntry ? 'seam' : false;
         if (syncMode && this.isClockSyncActive()) {
           const fresh = resolveSyncedBgmTarget(
             pl,
@@ -1134,20 +1290,20 @@ class SoundEngine {
           );
           if (fresh) {
             if (fresh.inBridgeDelayMs > 25) {
-              this.scheduleNextTrackPlayback(fresh.inBridgeDelayMs);
+              this.scheduleNextTrackPlayback(fresh.inBridgeDelayMs, undefined, seamEntry);
               return;
             }
             if (fresh.track.id !== track.id) {
-              this.scheduleNextTrackPlayback(0);
+              this.scheduleNextTrackPlayback(0, undefined, seamEntry);
               return;
             }
             this.stageTrackOrder = fresh.trackOrder;
             this.stageTrackPos = fresh.trackIndex;
-            this.startTrackFromBuffer(track, buf, epoch, fresh.offsetSec, false);
+            this.startTrackFromBuffer(track, buf, epoch, fresh.offsetSec, fadeMode);
             return;
           }
         }
-        this.startTrackFromBuffer(track, buf, epoch, explicitOffsetSec);
+        this.startTrackFromBuffer(track, buf, epoch, explicitOffsetSec, fadeMode);
       };
 
       const waitMs = Math.max(0, this.pendingDropAt - performance.now());
@@ -1162,20 +1318,53 @@ class SoundEngine {
     });
   }
 
+  private maybePrewarmNextStageTrack() {
+    if (
+      this.muted ||
+      this.bgmPaused ||
+      this.studioPreviewStage !== null ||
+      this.manualStudioControl ||
+      TIME_SCALE > 1
+    ) {
+      return;
+    }
+    const pl = this.stagePlaylist;
+    if (!pl || pl.stageId === 'zero') return;
+    const ruleIdx = BGM_STAGES.findIndex((r) => r.id === pl.stageId);
+    if (ruleIdx < 0 || ruleIdx + 1 >= BGM_STAGES.length) return;
+    const curRule = BGM_STAGES[ruleIdx];
+    const nextRule = BGM_STAGES[ruleIdx + 1];
+    const targetMs = getEffectiveTargetMs(DEFAULT_TARGET_MS);
+    const boundaryMs = targetMs - Math.max(0, curRule.minHours) * 3_600_000;
+    const msToBoundary = boundaryMs - syncedNowMs();
+    if (msToBoundary <= 0 || msToBoundary > 18_000) return;
+    if (this.prewarmedStageId === nextRule.id) return;
+
+    const nextPl = resolveStagePlaylist(nextRule.id);
+    if (!nextPl || nextPl.tracks.length === 0) return;
+    const anchorMs = getStageAnchorMs(nextRule.id, targetMs);
+    const preview = resolveSyncedBgmTarget(nextPl, anchorMs + 40, targetMs, this.runtimeDurations);
+    const targetTrack = preview?.track ?? nextPl.tracks[0];
+    if (!targetTrack) return;
+    this.prewarmedStageId = nextRule.id;
+    void this.fetchAndDecodeTrack(targetTrack.url);
+  }
+
   private startTrackFromBuffer(
     track: BgmTrackInfo,
     buf: AudioBuffer,
     epoch: number,
     explicitOffsetSec?: number,
-    quickFade = false,
+    quickFade: boolean | 'seam' = false,
   ) {
-    if (epoch !== this.bgmEpoch || this.muted || this.bgmPaused) return;
+    if (this.destroyed || epoch !== this.bgmEpoch || this.muted || this.bgmPaused) return;
     if (BGM.startAfterIntro && !this.stageRevealed) return;
     const ctx = this.ctx;
     const pl = this.stagePlaylist;
     if (!ctx || ctx.state !== 'running' || !this.bgmLevel || !this.transitionReverb || !pl) return;
 
     this.clearBgmTimers();
+    this.stopFadingVoices();
     this.cleanupVoice(this.activeVoice);
     this.pausedAtSec = 0;
 
@@ -1209,9 +1398,12 @@ class SoundEngine {
 
     const tailGain = ctx.createGain();
     const t = ctx.currentTime;
-    const fadeSec = quickFade
-      ? Math.min(0.05, Math.max(0.02, settings.fadeInSec))
-      : Math.max(0.01, settings.fadeInSec);
+    const fadeSec =
+      quickFade === true
+        ? Math.min(0.05, Math.max(0.02, settings.fadeInSec))
+        : quickFade === 'seam'
+          ? Math.min(0.28, Math.max(0.02, settings.fadeInSec))
+          : Math.max(0.01, settings.fadeInSec);
 
     if (fadeSec <= 0.025) {
       tailGain.gain.setValueAtTime(1, t);
@@ -1274,7 +1466,7 @@ class SoundEngine {
     };
 
     src.onended = () => {
-      if (this.activeVoice !== voice || epoch !== this.bgmEpoch) return;
+      if (this.destroyed || this.activeVoice !== voice || epoch !== this.bgmEpoch) return;
       this.clearBgmTimers();
       this.cleanupVoice(voice);
       this.activeVoice = null;
@@ -1295,13 +1487,17 @@ class SoundEngine {
 
     this.bgmMonitorTimer = window.setInterval(() => {
       const av = this.activeVoice;
-      if (!av || av !== voice || !this.ctx) return;
+      if (this.destroyed || !av || av !== voice || !this.ctx) {
+        this.clearBgmTimers();
+        return;
+      }
 
       const nowPerf = performance.now();
       if (this.isClockSyncActive() && !av.fadingOut && nowPerf - this.lastSyncCheckAt >= 1500) {
         this.lastSyncCheckAt = nowPerf;
         this.reconcileVoiceWithClock(av);
         if (this.activeVoice !== av) return;
+        this.maybePrewarmNextStageTrack();
       }
 
       if (av.looping) return;
@@ -1438,11 +1634,12 @@ class SoundEngine {
   private setupDevHmrSync() {
     if (!import.meta.env.DEV || !import.meta.hot) return;
     import.meta.hot.on('studio:sync', (raw: unknown) => {
-      if (!raw || typeof raw !== 'object') return;
+      if (this.destroyed || !raw || typeof raw !== 'object') return;
       this.handleRemoteStudioSync(raw as DevStudioHmrMsg);
     });
 
     const announce = () => {
+      if (this.destroyed) return;
       const curTarget = getDevTargetOverrideMs();
       if (
         SHOW_STUDIO &&
@@ -1465,15 +1662,44 @@ class SoundEngine {
   }
 
   private applySyncedDevTargetMsLocal(targetMs: number | null, broadcast: boolean) {
-    if (!import.meta.env.DEV) return;
-    setDevTargetOverrideMs(targetMs);
+    if (!import.meta.env.DEV || this.destroyed) return;
+    const prevEffectiveStage =
+      this.stagePlaylist?.stageId ?? this.studioPreviewStage ?? this.timelineStageId;
+    const wasManualOrPreview = this.studioPreviewStage !== null || this.manualStudioControl;
+
     this.studioPreviewStage = null;
     this.manualStudioControl = false;
     this.bgmPaused = false;
-    this.notify();
-    if (this.activeVoice && this.stagePlaylist) {
-      this.reconcileVoiceWithClock(this.activeVoice);
+    this.cancelPendingPhaseBass();
+
+    this.suppressClockSync = true;
+    try {
+      setDevTargetOverrideMs(targetMs);
+    } finally {
+      this.suppressClockSync = false;
     }
+
+    const nextRemaining = getEffectiveTargetMs(DEFAULT_TARGET_MS) - syncedNowMs();
+    const nextStage = resolveBgmStageId(nextRemaining, nextRemaining <= 0);
+    const justCrossedZero = prevEffectiveStage !== 'zero' && nextStage === 'zero';
+    this.timelineStageId = nextStage;
+
+    if (prevEffectiveStage !== nextStage || !this.stagePlaylist) {
+      this.applyStageSelection(nextStage, justCrossedZero, false);
+    } else if (this.activeVoice) {
+      if (wasManualOrPreview) {
+        this.stopFadingVoices();
+        this.stageTrackOrder = this.buildTrackOrder(
+          this.stagePlaylist.tracks,
+          this.stagePlaylist.mode,
+        );
+      }
+      this.reconcileVoiceWithClock(this.activeVoice);
+    } else if (this.bgmDropTimer === null) {
+      this.maybeStartBgm();
+    }
+
+    this.notify();
     if (broadcast) {
       this.emitDevStudioMsg({ type: 'time-target', targetMs });
     }
@@ -1509,7 +1735,7 @@ class SoundEngine {
   }
 
   private handleRemoteStudioSync(msg: DevStudioHmrMsg) {
-    if (!import.meta.env.DEV) return;
+    if (!import.meta.env.DEV || this.destroyed) return;
     switch (msg.type) {
       case 'snapshot':
       case 'hello': {
@@ -1517,12 +1743,28 @@ class SoundEngine {
           this.studioOverrides.set(id, cfg);
         }
         if (msg.targetMs !== undefined) {
-          setDevTargetOverrideMs(msg.targetMs);
+          this.suppressClockSync = true;
+          try {
+            setDevTargetOverrideMs(msg.targetMs);
+          } finally {
+            this.suppressClockSync = false;
+          }
+          const nextRem = getEffectiveTargetMs(DEFAULT_TARGET_MS) - syncedNowMs();
+          this.timelineStageId = resolveBgmStageId(nextRem, nextRem <= 0);
         }
         if (msg.previewStage !== undefined && msg.previewStage !== this.studioPreviewStage) {
           this.manualStudioControl = msg.previewStage !== null;
           this.studioPreviewStage = msg.previewStage;
+          this.cancelPendingPhaseBass();
           this.applyStageSelection(msg.previewStage ?? this.timelineStageId, false, false);
+        } else if (msg.targetMs !== undefined && this.studioPreviewStage === null) {
+          const targetStage = this.timelineStageId;
+          if (this.stagePlaylist?.stageId !== targetStage) {
+            this.cancelPendingPhaseBass();
+            this.applyStageSelection(targetStage, targetStage === 'zero', false);
+          } else if (this.activeVoice) {
+            this.reconcileVoiceWithClock(this.activeVoice);
+          }
         } else if (this.activeVoice) {
           const effective = this.getEffectiveSettings(this.activeVoice.track);
           this.applyLiveSettingsToVoice(this.activeVoice, effective);
@@ -1568,6 +1810,7 @@ class SoundEngine {
     if (stageId === null) this.manualStudioControl = false;
     else this.manualStudioControl = true;
     this.studioPreviewStage = stageId;
+    this.cancelPendingPhaseBass();
     const target = stageId ?? this.timelineStageId;
     this.applyStageSelection(target, false, withSlowTransition);
     if (broadcast) {
@@ -1579,6 +1822,7 @@ class SoundEngine {
     if (targetStageId) {
       this.studioPreviewStage = targetStageId;
     }
+    this.cancelPendingPhaseBass();
     const target = targetStageId ?? this.studioPreviewStage ?? this.timelineStageId;
     this.applyStageSelection(target, false, true);
     if (broadcast) {
@@ -1600,6 +1844,11 @@ class SoundEngine {
     this.stageTrackPos = idx;
     this.bgmPaused = false;
     this.pausedAtSec = 0;
+    this.clearBgmTimers();
+    this.cleanupVoice(this.activeVoice);
+    this.activeVoice = null;
+    this.stopFadingVoices();
+    this.cancelPendingPhaseBass();
     this.scheduleNextTrackPlayback(0);
     this.notify();
     if (broadcast) {
@@ -1615,6 +1864,8 @@ class SoundEngine {
     const dur = this.activeVoice?.duration ?? buf?.duration ?? 0;
     const clamped = Math.max(0, Math.min(sec, Math.max(0, dur - 0.05)));
 
+    this.stopFadingVoices();
+    this.cancelPendingPhaseBass();
     if (!buf || this.bgmPaused || this.muted || this.ctx?.state !== 'running') {
       this.pausedAtSec = clamped;
       this.notify();
@@ -1629,6 +1880,8 @@ class SoundEngine {
 
   private applyPauseStateLocal(nextPaused: boolean, explicitPosSec: number | undefined, broadcast: boolean) {
     this.manualStudioControl = true;
+    this.stopFadingVoices();
+    this.cancelPendingPhaseBass();
     if (!nextPaused) {
       this.bgmPaused = false;
       if (explicitPosSec !== undefined) this.pausedAtSec = explicitPosSec;
@@ -1649,9 +1902,10 @@ class SoundEngine {
       return;
     }
 
+    this.bgmEpoch++;
+    this.clearBgmTimers();
     if (this.activeVoice) {
       this.pausedAtSec = explicitPosSec ?? this.getVoicePositionSec(this.activeVoice);
-      this.clearBgmTimers();
       this.cleanupVoice(this.activeVoice);
       this.activeVoice = null;
     } else if (explicitPosSec !== undefined) {
@@ -1814,6 +2068,7 @@ class SoundEngine {
    * 3. High-passed blazing stereo Supersaw Treble chord/lead shimmer sweeping up smoothly
    */
   private fireEdmSustainDrop(spec: {
+    startDelaySec?: number;
     rootHz: number;
     durationSec: number;
     subGain: number;
@@ -1831,7 +2086,8 @@ class SoundEngine {
     const a = this.activeOut();
     if (!a) return;
     const { ctx, dry, wet, bassBus, subReverb } = a;
-    const t = ctx.currentTime;
+    const delaySec = Math.max(0, spec.startDelaySec ?? 0);
+    const t = ctx.currentTime + delaySec;
     const dur = spec.durationSec;
     const holdEnd = t + dur * 0.56;
     const stopAt = t + dur + 0.08;
@@ -1971,7 +2227,7 @@ class SoundEngine {
 
     // 4. Optional crisp digital shatter/glitch transient (no drum boom)
     if (spec.shatterGlitchGain && spec.shatterGlitchGain > 0) {
-      this.triggerGlitchSlice(0, 0.058, spec.shatterGlitchGain, 1500, 9200, true, 0, 1.15);
+      this.triggerGlitchSlice(delaySec, 0.058, spec.shatterGlitchGain, 1500, 9200, true, 0, 1.15);
     }
   }
 
@@ -2238,24 +2494,50 @@ class SoundEngine {
   /**
    * Day (DD) rollover SFX:
    * Long sustained EDM Reese Bass growl + wide luminous Supersaw Treble drop + stereo glitch tear.
+   * When crossing a BGM stage boundary, gives the outgoing track clean Tape-Stop Slow+Reverb room first,
+   * then lands the heavy Bass Drop so it finishes cleanly right before the next stage track drops in.
    */
-  playDayRollover(tension: number) {
+  playDayRollover(tension: number, stageTransition = false) {
+    if (this.destroyed) return;
     this.triggerGlitchSlice(0, 0.048, 0.16 + tension * 0.04, 900, 9000, true, -0.45, 1.2);
     this.triggerGlitchSlice(0.036, 0.042, 0.13, 1500, 9600, false, 0.45, 0.95);
-    this.fireEdmSustainDrop({
+    const hasOutgoingBgm =
+      BGM_TRANSITION.enabled &&
+      ((this.activeVoice !== null && !this.bgmPaused) ||
+        performance.now() - this.lastSlowTransitionAt < 650);
+    const usePhaseBridge = stageTransition && hasOutgoingBgm;
+    const bassDelaySec = usePhaseBridge ? 0.68 : 0;
+    const bassDurSec = usePhaseBridge ? 1.44 : 2.85;
+    const dropSpec = {
       rootHz: 36.71, // D1 heavy sustained EDM sub
-      durationSec: 2.85,
-      subGain: 0.62,
-      reeseGain: 0.36,
+      durationSec: bassDurSec,
+      subGain: usePhaseBridge ? 0.72 : 0.62,
+      reeseGain: usePhaseBridge ? 0.42 : 0.36,
       reeseCutStart: 340,
       reeseCutEnd: 1150 + tension * 350,
       reeseLfoHz: 3.8,
       reeseLfoDepth: 190,
       trebleNotes: [587.33, 880.0, 1174.66, 1479.98], // D5, A5, D6, F#6 wide supersaw treble
-      trebleGain: 0.088,
+      trebleGain: usePhaseBridge ? 0.092 : 0.088,
       trebleCutStart: 1900,
       trebleCutEnd: 9800,
-    });
+    };
+
+    if (stageTransition) {
+      this.cancelPendingPhaseBass();
+      const token = this.phaseDropEpoch;
+      this.phaseBassEndsAt = performance.now() + (bassDelaySec + bassDurSec + 0.03) * 1000;
+      if (bassDelaySec > 0) {
+        this.phaseDropTimer = window.setTimeout(() => {
+          this.phaseDropTimer = null;
+          if (!this.destroyed && !this.muted && token === this.phaseDropEpoch) {
+            this.fireEdmSustainDrop(dropSpec);
+          }
+        }, bassDelaySec * 1000);
+        return;
+      }
+    }
+    this.fireEdmSustainDrop(dropSpec);
   }
 
   /** Authentic digital screen glitch SFX (bitcrush stutters & FM tears, no bass boom). */
@@ -2361,6 +2643,6 @@ export const sfx = new SoundEngine();
 
 if (import.meta.hot) {
   import.meta.hot.dispose(() => {
-    sfx.stopBgm();
+    sfx.destroy();
   });
 }
