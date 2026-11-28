@@ -1,11 +1,14 @@
-วางไฟล์เพลงประกอบ (.wav) ของคุณไว้ในโฟลเดอร์นี้ได้เลย (ไม่ต้องตั้งชื่อตายตัว หรือจะตั้งว่า bgm.wav ก็ได้)
+วางไฟล์เพลง (.wav / .mp3 / .ogg / .flac) ตามโฟลเดอร์ระยะวันด้านล่างนี้ได้เลยครับ:
 
-วิธีใช้งาน:
-1. นำไฟล์ .wav (รองรับ .mp3 / .ogg / .flac ด้วย) มาวางไว้ในโฟลเดอร์ E:\Archive\GenshinCountD\src\audio\
-2. ระบบจะตรวจจับ เล่น และวนลูป (Loop แบบไร้รอยต่อ) ให้อัตโนมัติทั้งตอนรัน dev และตอน build
-3. ปรับระดับเสียงเพลง, ปรับความดัง SFX, หรือกำหนดจุดลูปได้ในไฟล์:
-   E:\Archive\GenshinCountD\src\config.ts (ที่ออบเจ็กต์ BGM)
+1. src/audio/stage-14d/    -> เล่นเมื่อเหลือเวลา > 14 วัน
+2. src/audio/stage-7d/     -> เล่นเมื่อเหลือเวลา 7 - 14 วัน
+3. src/audio/stage-1d/     -> เล่นเมื่อเหลือเวลา 1 - 7 วัน
+4. src/audio/stage-final/  -> เล่นเมื่อเหลือเวลา < 24 ชั่วโมง (ก่อนชนศูนย์)
+5. src/audio/stage-zero/   -> เล่นเมื่อนับถึง 00:00:00:00 (Crimson Overdrive)
 
-Drop your `.wav` background music file directly into this folder (`src/audio/`).
-It will be auto-detected and seamlessly looped via Web Audio API.
-Adjust volume, fade-in, and loop points inside `src/config.ts` under `export const BGM`.
+หมายเหตุ:
+- วางไฟล์ลงในโฟลเดอร์ src/audio/ (นอกโฟลเดอร์ย่อย) เพื่อใช้เป็นเพลงสำรองอัตโนมัติ (ถ้าช่วงไหนยังไม่มีไฟล์ ระบบจะใช้เพลงสำรองให้โดยไม่เงียบ)
+- ใส่หลายไฟล์ในโฟลเดอร์เดียวกันได้! ตั้งชื่อนำหน้า 01_, 02_ เพื่อเรียงลำดับ หรือเปลี่ยนโหมดเป็น shuffle / random-loop ได้ใน src/config.ts
+- เวลาเปลี่ยนช่วงวัน ระบบจะทำเอฟเฟกต์ Tape-Stop Slow+Reverb พร้อมเสียงนาฬิกาช้าลงคั่นก่อนเข้าเพลงช่วงใหม่อัตโนมัติ
+- ปรับระดับเสียงแยกแต่ละช่วง เกณฑ์วัน และความแรงของ Slow+Reverb ได้ที่ BGM, BGM_STAGES, BGM_TRANSITION ในไฟล์:
+  E:\Archive\GenshinCountD\src\config.ts

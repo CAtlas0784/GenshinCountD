@@ -1,25 +1,52 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { BGM, SKIP_INTRO } from './config';
-import { resolveBgmUrl } from './lib/bgm';
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
+import { BGM, BGM_STAGES, BGM_TRANSITION, SHOW_STUDIO, SKIP_INTRO } from './config';
+import { hasAnyBgmTrack, resolveBgmStageId } from './lib/bgm';
 import { sfx } from './lib/sfx';
 import { IntroGate } from './components/intro/IntroGate';
 import { CountdownStage } from './components/stage/CountdownStage';
+import { useCountdown } from './hooks/useCountdown';
 import { useReducedMotion } from './hooks/useReducedMotion';
+
+const AudioStudio = lazy(() =>
+  import('./components/studio/AudioStudio').then((m) => ({ default: m.AudioStudio })),
+);
 
 export function App() {
   const reduced = useReducedMotion();
+  const { ms, zero } = useCountdown();
   const [introDone, setIntroDone] = useState(() => SKIP_INTRO || reduced);
+  const [studioOpen, setStudioOpen] = useState(() => SHOW_STUDIO);
   const [flash, setFlash] = useState(false);
   const [, setAudioTick] = useState(0);
   const flashTimer = useRef<number | null>(null);
 
-  const bgmUrl = resolveBgmUrl();
+  const bgmStageId = resolveBgmStageId(ms, zero);
+  const prevBgmStageRef = useRef(bgmStageId);
+  const hasBgm = hasAnyBgmTrack();
 
   useEffect(() => sfx.subscribe(() => setAudioTick((n) => n + 1)), []);
 
   useEffect(() => {
-    sfx.configureBgm(bgmUrl, introDone);
-  }, [bgmUrl, introDone, BGM.volume, BGM.sfxVolume, BGM.loop, BGM.loopStartSec, BGM.loopEndSec]);
+    const justCrossedZero =
+      prevBgmStageRef.current !== 'zero' && bgmStageId === 'zero' && !reduced;
+    prevBgmStageRef.current = bgmStageId;
+    sfx.setMusicStage(bgmStageId, introDone, justCrossedZero);
+  }, [
+    bgmStageId,
+    introDone,
+    reduced,
+    BGM.volume,
+    BGM.sfxVolume,
+    BGM.loop,
+    BGM.defaultMode,
+    BGM.loopStartSec,
+    BGM.loopEndSec,
+    BGM.fadeInSec,
+    BGM.trackFadeSec,
+    BGM.customUrl,
+    BGM_STAGES,
+    BGM_TRANSITION.enabled,
+  ]);
 
   useEffect(() => {
     if (reduced) setIntroDone(true);
@@ -27,8 +54,22 @@ export function App() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'SELECT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
       if (e.key === 'm' || e.key === 'M') {
-        sfx.toggleMute();
+        if (e.shiftKey) {
+          setStudioOpen((open) => !open);
+        } else {
+          sfx.toggleMute();
+        }
       }
     };
     window.addEventListener('keydown', onKey);
@@ -51,7 +92,6 @@ export function App() {
 
   const muted = sfx.isMuted();
   const ready = sfx.isReady();
-  const hasBgm = bgmUrl !== null;
   const soundLabel = muted ? (hasBgm ? 'AUDIO OFF' : 'SFX OFF') : hasBgm ? 'AUDIO ON' : 'SFX ON';
 
   return (
@@ -66,6 +106,12 @@ export function App() {
 
       {!introDone && <IntroGate reduced={reduced} onDone={finishIntro} />}
       {flash && <div className="intro-flash" aria-hidden />}
+
+      {studioOpen && (
+        <Suspense fallback={null}>
+          <AudioStudio onClose={() => setStudioOpen(false)} />
+        </Suspense>
+      )}
 
       <button
         type="button"

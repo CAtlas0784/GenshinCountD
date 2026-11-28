@@ -1,23 +1,86 @@
-import { BGM } from '../config';
+import {
+  BGM,
+  BGM_TRANSITION,
+  TIME_SCALE,
+  type BgmPlayMode,
+  type BgmStageId,
+  type BgmTrackSettings,
+} from '../config';
+import {
+  collectExportableBgmTracks,
+  listAllBgmTracks,
+  mergeTrackSettings,
+  resolveStagePlaylist,
+  type BgmTrackInfo,
+  type EffectiveTrackSettings,
+  type ResolvedPlaylist,
+} from './bgm';
+import { formatBgmTracksTsBlock } from './trackFormat';
 import type { ScreenGlitchKind } from '../components/stage/glitchEngine';
 
+const STUDIO_STORAGE_KEY = 'genshin73_audio_studio_v1';
+
+interface BgmVoice {
+  src: AudioBufferSourceNode;
+  hpFilter: BiquadFilterNode;
+  filter: BiquadFilterNode;
+  dryGain: GainNode;
+  wetGain: GainNode;
+  trackGain: GainNode;
+  tailGain: GainNode;
+  track: BgmTrackInfo;
+  url: string;
+  duration: number;
+  anchorCtxTime: number;
+  anchorTrackSec: number;
+  rate: number;
+  singleLoop: boolean;
+  looping: boolean;
+  loopStart: number;
+  loopEnd: number;
+  endSec: number;
+  fadeOutSec: number;
+  fadingOut: boolean;
+  stopTimer: number | null;
+}
+
+export interface AudioStudioSnapshot {
+  currentStage: BgmStageId;
+  effectiveStage: BgmStageId;
+  previewStage: BgmStageId | null;
+  paused: boolean;
+  playing: boolean;
+  muted: boolean;
+  ready: boolean;
+  currentTrack: BgmTrackInfo | null;
+  poolTracks: BgmTrackInfo[];
+  allTracks: BgmTrackInfo[];
+  durationSec: number;
+  positionSec: number;
+  settings: EffectiveTrackSettings | null;
+  hasOverride: boolean;
+  editedTrackIds: string[];
+  exportableCount: number;
+  waveformPeaks: number[];
+}
+
 /**
- * Procedural Web Audio synthesizer + gapless looping BGM player:
- * - BGM (dropped in `src/audio/`) plays via Web Audio `AudioBufferSourceNode` with 0-gap loop
- *   and independent `BGM.volume` gain (`src/config.ts`).
+ * Procedural Web Audio synthesizer + multi-stage DAW-capable BGM player:
+ * - Supports 5 timeline stage folders in `src/audio/`, multi-track playlists,
+ *   per-track cut (`startSec` / `endSec`), A-B loop (`loopStartSec` / `loopEndSec`),
+ *   real-time Speed/Pitch, Reverb, 2-band HPF/LPF EQ, Seek, and Tape-Stop Slow+Reverb transitions.
  * - Digital glitch SFX (ticks, digit slices, screen tears, chaos cuts) use sample-level
  *   PCM bitcrushed stutters and FM/comb data zips with zero muddy bass boom.
- * - Rainbow starburst transitions (IntroGate flash & 0-climax rainbow supernova) detonate a
- *   multi-layer WaveShaper-saturated sub-bass drop + cavernous reverb tail.
+ * - Rainbow starburst transitions detonate a pure heavy sub-bass drop.
  */
 class SoundEngine {
   private ctx: AudioContext | null = null;
   private master: GainNode | null = null;
   private sfxBus: GainNode | null = null;
-  private bgmFade: GainNode | null = null;
   private bgmLevel: GainNode | null = null;
   private dry: GainNode | null = null;
   private wet: GainNode | null = null;
+  private transitionReverb: GainNode | null = null;
   private bassBus: WaveShaperNode | null = null;
   private subReverb: GainNode | null = null;
   private glitchBufs: AudioBuffer[] = [];
@@ -25,12 +88,24 @@ class SoundEngine {
   private tickBufs: AudioBuffer[] = [];
   private tockBufs: AudioBuffer[] = [];
   private noiseBuf: AudioBuffer | null = null;
-  private bgmUrl: string | null = null;
-  private bgmLoadingUrl: string | null = null;
-  private bgmLoadedUrl: string | null = null;
-  private bgmBuffer: AudioBuffer | null = null;
-  private bgmSource: AudioBufferSourceNode | null = null;
+  private bgmCache = new Map<string, AudioBuffer>();
+  private waveformCache = new Map<string, number[]>();
+  private studioOverrides = new Map<string, BgmTrackSettings>();
+  private studioPreviewStage: BgmStageId | null = null;
+  private timelineStageId: BgmStageId = '14d';
+  private stagePlaylist: ResolvedPlaylist | null = null;
+  private stageTrackOrder: BgmTrackInfo[] = [];
+  private stageTrackPos = 0;
+  private activeVoice: BgmVoice | null = null;
+  private currentTrackMeta: BgmTrackInfo | null = null;
+  private bgmPaused = false;
+  private pausedAtSec = 0;
   private bgmEpoch = 0;
+  private bgmDropTimer: number | null = null;
+  private bgmPrewarmTimer: number | null = null;
+  private bgmMonitorTimer: number | null = null;
+  private pendingDropAt = 0;
+  private lastStageSwitchAt = 0;
   private stageRevealed = false;
   private tickParity = false;
   private muted = false;
@@ -39,6 +114,7 @@ class SoundEngine {
 
   constructor() {
     if (typeof window !== 'undefined') {
+      this.loadStudioOverrides();
       this.tryAutoStart();
       const unlockOnGesture = () => {
         this.unlock();
@@ -46,6 +122,29 @@ class SoundEngine {
       window.addEventListener('pointerdown', unlockOnGesture, { passive: true });
       window.addEventListener('keydown', unlockOnGesture, { passive: true });
       window.addEventListener('touchstart', unlockOnGesture, { passive: true });
+    }
+  }
+
+  private loadStudioOverrides() {
+    try {
+      const raw = window.localStorage.getItem(STUDIO_STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as Record<string, BgmTrackSettings>;
+      for (const [k, v] of Object.entries(parsed)) {
+        if (v && typeof v === 'object') this.studioOverrides.set(k, v);
+      }
+    } catch {
+      // ignore invalid storage
+    }
+  }
+
+  private saveStudioOverrides() {
+    try {
+      const obj: Record<string, BgmTrackSettings> = {};
+      for (const [k, v] of this.studioOverrides.entries()) obj[k] = v;
+      window.localStorage.setItem(STUDIO_STORAGE_KEY, JSON.stringify(obj));
+    } catch {
+      // ignore storage quota
     }
   }
 
@@ -304,9 +403,17 @@ class SoundEngine {
       bgmLevel.gain.value = this.clampVol(BGM.volume);
       bgmLevel.connect(master);
 
-      const bgmFade = ctx.createGain();
-      bgmFade.gain.value = 1;
-      bgmFade.connect(bgmLevel);
+      // Deep 3.0s dark cathedral reverb for tape-stop Slow+Reverb & echoing clock transitions
+      const transConvolver = ctx.createConvolver();
+      transConvolver.buffer = this.buildReverbImpulse(ctx, 3.0, 2.3);
+      const transLp = ctx.createBiquadFilter();
+      transLp.type = 'lowpass';
+      transLp.frequency.value = 2400;
+      const transitionReverb = ctx.createGain();
+      transitionReverb.gain.value = 0.85;
+      transitionReverb.connect(transConvolver);
+      transConvolver.connect(transLp);
+      transLp.connect(master);
 
       const dry = ctx.createGain();
       dry.gain.value = 1;
@@ -347,7 +454,7 @@ class SoundEngine {
       this.master = master;
       this.sfxBus = sfxBus;
       this.bgmLevel = bgmLevel;
-      this.bgmFade = bgmFade;
+      this.transitionReverb = transitionReverb;
       this.dry = dry;
       this.wet = wet;
       this.bassBus = bassBus;
@@ -410,106 +517,869 @@ class SoundEngine {
     this.notify();
   }
 
-  /** Configure / live-update BGM track URL, loop points, and BGM/SFX gain levels from `config.ts`. */
-  configureBgm(url: string | null, revealed: boolean) {
+  private targetBgmGain(): number {
+    const stageMult = this.stagePlaylist?.volume ?? 1;
+    return this.clampVol(BGM.volume * stageMult);
+  }
+
+  private getEffectiveSettings(track: BgmTrackInfo): EffectiveTrackSettings {
+    const stageRule = this.stagePlaylist?.stageRule;
+    const override = this.studioOverrides.get(track.id);
+    return mergeTrackSettings(track, stageRule, override);
+  }
+
+  private trackIdsEqual(a: BgmTrackInfo[], b: BgmTrackInfo[]): boolean {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (a[i].id !== b[i].id || a[i].url !== b[i].url) return false;
+    }
+    return true;
+  }
+
+  private buildTrackOrder(
+    tracks: BgmTrackInfo[],
+    mode: BgmPlayMode,
+    avoidFirstId?: string,
+  ): BgmTrackInfo[] {
+    if (tracks.length <= 1) return [...tracks];
+    if (mode === 'random-loop') {
+      const idx = Math.floor(Math.random() * tracks.length);
+      return [tracks[idx]];
+    }
+    if (mode === 'shuffle') {
+      const arr = [...tracks];
+      for (let i = arr.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [arr[i], arr[j]] = [arr[j], arr[i]];
+      }
+      if (avoidFirstId && arr.length > 1 && arr[0].id === avoidFirstId) {
+        [arr[0], arr[arr.length - 1]] = [arr[arr.length - 1], arr[0]];
+      }
+      return arr;
+    }
+    return [...tracks];
+  }
+
+  private clearBgmTimers() {
+    if (this.bgmDropTimer !== null) {
+      window.clearTimeout(this.bgmDropTimer);
+      this.bgmDropTimer = null;
+    }
+    if (this.bgmPrewarmTimer !== null) {
+      window.clearTimeout(this.bgmPrewarmTimer);
+      this.bgmPrewarmTimer = null;
+    }
+    if (this.bgmMonitorTimer !== null) {
+      window.clearInterval(this.bgmMonitorTimer);
+      this.bgmMonitorTimer = null;
+    }
+  }
+
+  private cleanupVoice(voice: BgmVoice | null) {
+    if (!voice) return;
+    if (voice.stopTimer !== null) {
+      window.clearTimeout(voice.stopTimer);
+      voice.stopTimer = null;
+    }
+    try {
+      voice.src.onended = null;
+      voice.src.stop();
+    } catch {
+      // ignore already-stopped nodes
+    }
+    try {
+      voice.src.disconnect();
+      voice.hpFilter.disconnect();
+      voice.filter.disconnect();
+      voice.dryGain.disconnect();
+      voice.wetGain.disconnect();
+      voice.trackGain.disconnect();
+      voice.tailGain.disconnect();
+    } catch {
+      // ignore disconnect cleanup
+    }
+  }
+
+  private getVoicePositionSec(voice: BgmVoice, ctxTime?: number): number {
+    const ctx = this.ctx;
+    const nowCtx = ctxTime ?? ctx?.currentTime ?? voice.anchorCtxTime;
+    const elapsed = Math.max(0, nowCtx - voice.anchorCtxTime) * voice.rate;
+    const raw = voice.anchorTrackSec + elapsed;
+    if (voice.looping && voice.loopEnd > voice.loopStart) {
+      if (raw >= voice.loopEnd) {
+        const span = voice.loopEnd - voice.loopStart;
+        return voice.loopStart + ((raw - voice.loopStart) % span);
+      }
+      return Math.max(0, raw);
+    }
+    return Math.min(voice.endSec, Math.max(0, raw));
+  }
+
+  private resolveLoopBounds(
+    duration: number,
+    settings: EffectiveTrackSettings,
+  ): { startSec: number; endSec: number; loopStart: number; loopEnd: number } {
+    const safeDur = Math.max(0.05, duration);
+    const startSec = Math.min(settings.startSec, Math.max(0, safeDur - 0.1));
+    const endSec =
+      settings.endSec > startSec + 0.05 && settings.endSec <= safeDur ? settings.endSec : safeDur;
+    const loopStart = Math.max(0, Math.min(settings.loopStartSec, Math.max(0, endSec - 0.05)));
+    const loopEnd =
+      settings.loopEndSec > loopStart + 0.05 && settings.loopEndSec <= endSec
+        ? settings.loopEndSec
+        : endSec;
+    return { startSec, endSec, loopStart, loopEnd };
+  }
+
+  private isSingleLoopMode(): boolean {
+    return Boolean(
+      BGM.loop &&
+        this.stagePlaylist &&
+        (this.stageTrackOrder.length <= 1 || this.stagePlaylist.mode === 'random-loop'),
+    );
+  }
+
+  private schedulePerceptualFade(
+    gainParam: AudioParam,
+    from: number,
+    to: number,
+    startSec: number,
+    durationSec: number,
+  ) {
+    gainParam.cancelScheduledValues(startSec);
+    const safeFrom = Math.max(0.0001, from);
+    const safeTo = Math.max(0.0001, to);
+    gainParam.setValueAtTime(safeFrom, startSec);
+    if (durationSec <= 0.02) {
+      gainParam.linearRampToValueAtTime(safeTo, startSec + Math.max(0.012, durationSec));
+      return;
+    }
+    const steps = 8;
+    const rising = safeTo > safeFrom;
+    for (let i = 1; i <= steps; i++) {
+      const u = i / steps;
+      const amp = rising
+        ? safeFrom + (safeTo - safeFrom) * Math.pow(u, 2.0)
+        : safeTo + (safeFrom - safeTo) * Math.pow(1 - u, 2.0);
+      gainParam.linearRampToValueAtTime(Math.max(0.0001, amp), startSec + durationSec * u);
+    }
+  }
+
+  private applyLiveSettingsToVoice(voice: BgmVoice, settings: EffectiveTrackSettings) {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const t = ctx.currentTime;
+    const bounds = this.resolveLoopBounds(voice.duration, settings);
+
+    if (Math.abs(voice.rate - settings.playbackRate) > 0.0005) {
+      voice.anchorTrackSec = this.getVoicePositionSec(voice, t);
+      voice.anchorCtxTime = t;
+      voice.rate = settings.playbackRate;
+      voice.src.playbackRate.setTargetAtTime(voice.rate, t, 0.02);
+    }
+
+    voice.hpFilter.frequency.setTargetAtTime(settings.highpassHz, t, 0.02);
+    voice.filter.frequency.setTargetAtTime(settings.lowpassHz, t, 0.02);
+    voice.trackGain.gain.setTargetAtTime(this.clampVol(settings.volume), t, 0.025);
+
+    const revTarget = settings.reverb * Math.max(0.15, this.targetBgmGain());
+    voice.wetGain.gain.setTargetAtTime(revTarget, t, 0.03);
+
+    voice.endSec = bounds.endSec;
+    voice.loopStart = bounds.loopStart;
+    voice.loopEnd = bounds.loopEnd;
+    voice.fadeOutSec = settings.fadeOutSec;
+
+    const shouldNativeLoop = voice.singleLoop && settings.fadeOutSec <= 0.05;
+    if (voice.looping !== shouldNativeLoop) {
+      voice.anchorTrackSec = this.getVoicePositionSec(voice, t);
+      voice.anchorCtxTime = t;
+      voice.looping = shouldNativeLoop;
+      voice.src.loop = shouldNativeLoop;
+    }
+    if (voice.looping) {
+      voice.src.loopStart = bounds.loopStart;
+      voice.src.loopEnd = bounds.loopEnd;
+    }
+
+    // If user extends Fade-Out / End / Loop-B past current playhead while fading, cancel pending fade-out.
+    if (voice.fadingOut && !voice.looping) {
+      const boundary =
+        voice.singleLoop && voice.anchorTrackSec <= voice.loopEnd + 0.08
+          ? voice.loopEnd
+          : voice.endSec;
+      const effFadeOut = voice.singleLoop
+        ? voice.fadeOutSec
+        : voice.fadeOutSec > 0.01
+          ? voice.fadeOutSec
+          : BGM.trackFadeSec;
+      const pos = this.getVoicePositionSec(voice, t);
+      const triggerAt = boundary - effFadeOut * voice.rate;
+      if (effFadeOut <= 0.01 || pos < triggerAt - 0.05) {
+        voice.fadingOut = false;
+        this.schedulePerceptualFade(voice.tailGain.gain, voice.tailGain.gain.value, 1, t, 0.12);
+      }
+    }
+  }
+
+  /**
+   * Update active countdown music stage (5 day-range brackets), live volume, and play mode.
+   * Performs a Tape-Stop Slow+Reverb + slowing clock echoes bridge when crossing between stage pools.
+   */
+  setMusicStage(stageId: BgmStageId, revealed: boolean, justCrossedZero = false) {
+    this.timelineStageId = stageId;
     this.stageRevealed = revealed;
+
+    const effectiveStage = this.studioPreviewStage ?? stageId;
+    const effectiveCrossZero = this.studioPreviewStage ? false : justCrossedZero;
+    this.applyStageSelection(effectiveStage, effectiveCrossZero, false);
+  }
+
+  private applyStageSelection(
+    effectiveStage: BgmStageId,
+    justCrossedZero: boolean,
+    forceSlowTransition: boolean,
+  ) {
+    const nextPl = resolveStagePlaylist(effectiveStage);
 
     if (this.ctx && this.sfxBus) {
       this.sfxBus.gain.setTargetAtTime(this.clampVol(BGM.sfxVolume), this.ctx.currentTime, 0.03);
     }
-    if (this.ctx && this.bgmLevel) {
-      this.bgmLevel.gain.setTargetAtTime(this.clampVol(BGM.volume), this.ctx.currentTime, 0.03);
-    }
 
-    if (url !== this.bgmUrl) {
+    if (!nextPl) {
       this.bgmEpoch++;
-      this.stopBgm();
-      this.bgmBuffer = null;
-      this.bgmLoadedUrl = null;
-      this.bgmLoadingUrl = null;
-      this.bgmUrl = url;
+      this.clearBgmTimers();
+      this.cleanupVoice(this.activeVoice);
+      this.activeVoice = null;
+      this.stagePlaylist = null;
+      this.stageTrackOrder = [];
+      this.currentTrackMeta = null;
+      this.notify();
+      return;
     }
 
-    if (this.bgmSource && this.bgmBuffer) {
-      this.applyLoopBounds(this.bgmSource, this.bgmBuffer.duration);
+    const poolChanged =
+      !this.stagePlaylist ||
+      this.stagePlaylist.poolKey !== nextPl.poolKey ||
+      !this.trackIdsEqual(this.stagePlaylist.tracks, nextPl.tracks);
+
+    const prevMode = this.stagePlaylist?.mode;
+    this.stagePlaylist = nextPl;
+
+    if (this.ctx && this.bgmLevel) {
+      this.bgmLevel.gain.setTargetAtTime(this.targetBgmGain(), this.ctx.currentTime, 0.04);
     }
 
-    if (this.bgmUrl) {
-      this.ensureBgmLoaded();
-      this.maybeStartBgm();
+    if (!poolChanged && !forceSlowTransition) {
+      if (prevMode !== nextPl.mode) {
+        const currentId = this.activeVoice?.track.id ?? this.currentTrackMeta?.id;
+        this.stageTrackOrder = this.buildTrackOrder(nextPl.tracks, nextPl.mode);
+        const curIdx = currentId ? this.stageTrackOrder.findIndex((t) => t.id === currentId) : -1;
+        this.stageTrackPos = curIdx >= 0 ? curIdx : 0;
+      }
+      if (this.activeVoice) {
+        const settings = this.getEffectiveSettings(this.activeVoice.track);
+        this.applyLiveSettingsToVoice(this.activeVoice, settings);
+      } else if (this.bgmDropTimer === null && !this.bgmPaused) {
+        this.scheduleNextTrackPlayback(0);
+      }
+      this.notify();
+      return;
+    }
+
+    this.stageTrackOrder = this.buildTrackOrder(nextPl.tracks, nextPl.mode);
+    this.stageTrackPos = 0;
+    this.currentTrackMeta = this.stageTrackOrder[0] ?? null;
+
+    const nowMs = performance.now();
+    const oldVoice = this.activeVoice;
+    this.activeVoice = null;
+    this.bgmPaused = false;
+    this.clearBgmTimers();
+
+    if (oldVoice && BGM_TRANSITION.enabled && !this.muted) {
+      const rapidDemoSwitch =
+        !forceSlowTransition && TIME_SCALE > 1 && nowMs - this.lastStageSwitchAt < 3500;
+      this.lastStageSwitchAt = nowMs;
+
+      if (rapidDemoSwitch) {
+        this.cleanupVoice(oldVoice);
+        this.scheduleNextTrackPlayback(0);
+      } else {
+        const waitMs = this.triggerSlowReverbTransition(oldVoice, justCrossedZero);
+        this.scheduleNextTrackPlayback(waitMs);
+      }
+    } else {
+      this.cleanupVoice(oldVoice);
+      this.lastStageSwitchAt = nowMs;
+      this.scheduleNextTrackPlayback(justCrossedZero && BGM_TRANSITION.enabled ? 4500 : 0);
+    }
+    this.notify();
+  }
+
+  /**
+   * Execute real-time Tape-Stop Slow+Reverb on the outgoing BGM voice + slowing echoed clock hits.
+   */
+  private triggerSlowReverbTransition(voice: BgmVoice, isZeroClimax: boolean): number {
+    const ctx = this.ctx;
+    if (!ctx || ctx.state !== 'running') {
+      this.cleanupVoice(voice);
+      return 0;
+    }
+
+    const t = ctx.currentTime;
+    const dur = Math.max(0.6, BGM_TRANSITION.durationSec);
+    const minRate = Math.max(0.08, Math.min(0.85, BGM_TRANSITION.minPlaybackRate));
+    const lowEnd = Math.max(180, BGM_TRANSITION.lowpassEndHz);
+    const startRate = voice.rate;
+    const startFilter = voice.filter.frequency.value || 18000;
+    const startWet = voice.wetGain.gain.value || 0.0001;
+    const sendTarget =
+      Math.max(0.05, BGM_TRANSITION.reverbSend) * Math.max(0.15, this.targetBgmGain());
+
+    voice.src.onended = null;
+    voice.src.loop = false;
+
+    voice.src.playbackRate.cancelScheduledValues(t);
+    voice.src.playbackRate.setValueAtTime(Math.max(0.1, startRate), t);
+    voice.src.playbackRate.exponentialRampToValueAtTime(minRate, t + dur * 0.62);
+
+    voice.filter.frequency.cancelScheduledValues(t);
+    voice.filter.frequency.setValueAtTime(Math.max(200, startFilter), t);
+    voice.filter.frequency.exponentialRampToValueAtTime(lowEnd, t + dur * 0.72);
+
+    voice.dryGain.gain.cancelScheduledValues(t);
+    voice.dryGain.gain.setValueAtTime(1, t);
+    voice.dryGain.gain.linearRampToValueAtTime(0.14, t + dur * 0.45);
+    voice.dryGain.gain.exponentialRampToValueAtTime(0.0001, t + dur * 1.05);
+
+    voice.wetGain.gain.cancelScheduledValues(t);
+    voice.wetGain.gain.setValueAtTime(Math.max(0.0001, startWet), t);
+    voice.wetGain.gain.linearRampToValueAtTime(sendTarget, t + dur * 0.28);
+    voice.wetGain.gain.linearRampToValueAtTime(sendTarget * 0.8, t + dur * 0.78);
+    voice.wetGain.gain.exponentialRampToValueAtTime(0.0001, t + dur * 1.25);
+
+    voice.tailGain.gain.cancelScheduledValues(t);
+    voice.tailGain.gain.setValueAtTime(Math.max(0.0001, voice.tailGain.gain.value), t);
+    voice.tailGain.gain.linearRampToValueAtTime(0.82, t + dur * 0.75);
+    voice.tailGain.gain.exponentialRampToValueAtTime(0.0001, t + dur * 1.25);
+
+    const stopAtSec = dur * 1.32;
+    try {
+      voice.src.stop(t + stopAtSec);
+    } catch {
+      // ignore if already ended
+    }
+    voice.stopTimer = window.setTimeout(() => {
+      voice.stopTimer = null;
+      this.cleanupVoice(voice);
+    }, stopAtSec * 1000 + 120);
+
+    if (!isZeroClimax) {
+      this.scheduleSlowClockEchoes(t, dur);
+    }
+
+    return isZeroClimax ? 4500 : dur * 1000;
+  }
+
+  private scheduleSlowClockEchoes(t: number, dur: number) {
+    const a = this.activeOut();
+    if (!a || !this.transitionReverb) return;
+    const { ctx, dry } = a;
+    const count = Math.max(0, Math.min(5, Math.round(BGM_TRANSITION.clockHits)));
+    const ratios = [0.2, 0.48, 0.78, 0.92, 1.0];
+    const rates = [0.95, 0.82, 0.7, 0.62, 0.56];
+
+    for (let i = 0; i < count; i++) {
+      const hitAt = t + dur * (ratios[i] ?? 0.5);
+      const isTock = i % 2 === 1;
+      const pool = isTock ? this.tockBufs : this.tickBufs;
+      if (pool.length === 0) continue;
+
+      const src = ctx.createBufferSource();
+      src.buffer = pool[i % pool.length];
+      src.playbackRate.setValueAtTime(rates[i] ?? 0.72, hitAt);
+
+      const lp = ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.setValueAtTime(4600 - i * 750, hitAt);
+
+      const dG = ctx.createGain();
+      dG.gain.setValueAtTime(0.45, hitAt);
+      const wG = ctx.createGain();
+      wG.gain.setValueAtTime(0.85, hitAt);
+
+      src.connect(lp);
+      if (typeof ctx.createStereoPanner === 'function') {
+        const pan = ctx.createStereoPanner();
+        pan.pan.setValueAtTime(isTock ? 0.18 : -0.18, hitAt);
+        lp.connect(pan);
+        pan.connect(dG);
+        pan.connect(wG);
+      } else {
+        lp.connect(dG);
+        lp.connect(wG);
+      }
+      dG.connect(dry);
+      wG.connect(this.transitionReverb);
+      src.start(hitAt);
     }
   }
 
   stopBgm() {
-    if (!this.bgmSource) return;
-    try {
-      this.bgmSource.onended = null;
-      this.bgmSource.stop();
-      this.bgmSource.disconnect();
-    } catch {
-      // ignore already-stopped nodes
-    }
-    this.bgmSource = null;
+    this.bgmEpoch++;
+    this.clearBgmTimers();
+    this.cleanupVoice(this.activeVoice);
+    this.activeVoice = null;
   }
 
-  private applyLoopBounds(src: AudioBufferSourceNode, duration: number) {
-    src.loop = BGM.loop;
-    if (BGM.loop) {
-      const start = Math.max(0, Math.min(BGM.loopStartSec || 0, Math.max(0, duration - 0.05)));
-      src.loopStart = start;
-      src.loopEnd =
-        BGM.loopEndSec > start && BGM.loopEndSec <= duration ? BGM.loopEndSec : duration;
-    }
-  }
+  private computeWaveformPeaks(url: string, buf: AudioBuffer, bars = 120): number[] {
+    const cached = this.waveformCache.get(url);
+    if (cached && cached.length === bars) return cached;
 
-  private ensureBgmLoaded() {
-    const url = this.bgmUrl;
-    if (!url || this.bgmLoadedUrl === url || this.bgmLoadingUrl === url) return;
-    const ctx = this.ensureContext();
-    if (!ctx) return;
+    const ch0 = buf.getChannelData(0);
+    const ch1 = buf.numberOfChannels > 1 ? buf.getChannelData(1) : null;
+    const len = ch0.length;
+    const step = Math.max(1, Math.floor(len / bars));
+    const sampleStride = Math.max(1, Math.floor(step / 48));
+    const peaks: number[] = [];
+    let globalMax = 1e-4;
 
-    this.bgmLoadingUrl = url;
-    const epoch = this.bgmEpoch;
-    void (async () => {
-      try {
-        const res = await fetch(url);
-        if (!res.ok) return;
-        const arr = await res.arrayBuffer();
-        if (epoch !== this.bgmEpoch) return;
-        const decoded = await ctx.decodeAudioData(arr);
-        if (epoch !== this.bgmEpoch) return;
-        this.bgmBuffer = decoded;
-        this.bgmLoadedUrl = url;
-        this.bgmLoadingUrl = null;
-        this.maybeStartBgm();
-      } catch {
-        if (epoch === this.bgmEpoch) this.bgmLoadingUrl = null;
+    for (let i = 0; i < bars; i++) {
+      const start = i * step;
+      const end = Math.min(len, start + step);
+      let mx = 0;
+      for (let j = start; j < end; j += sampleStride) {
+        const v0 = Math.abs(ch0[j]);
+        const v1 = ch1 ? Math.abs(ch1[j]) : v0;
+        const v = (v0 + v1) * 0.5;
+        if (v > mx) mx = v;
       }
-    })();
+      peaks.push(mx);
+      if (mx > globalMax) globalMax = mx;
+    }
+
+    const norm = peaks.map((p) => Math.max(0.06, Math.min(1, p / globalMax)));
+    this.waveformCache.set(url, norm);
+    return norm;
+  }
+
+  private async fetchAndDecodeTrack(url: string): Promise<AudioBuffer | null> {
+    const cached = this.bgmCache.get(url);
+    if (cached) {
+      this.bgmCache.delete(url);
+      this.bgmCache.set(url, cached);
+      return cached;
+    }
+
+    const ctx = this.ensureContext();
+    if (!ctx) return null;
+
+    try {
+      const res = await fetch(url);
+      if (!res.ok) return null;
+      const arr = await res.arrayBuffer();
+      const decoded = await ctx.decodeAudioData(arr);
+      if (this.bgmCache.size >= 2) {
+        const oldestKey = this.bgmCache.keys().next().value;
+        if (oldestKey) this.bgmCache.delete(oldestKey);
+      }
+      this.bgmCache.set(url, decoded);
+      this.computeWaveformPeaks(url, decoded);
+      return decoded;
+    } catch {
+      return null;
+    }
   }
 
   private maybeStartBgm() {
-    if (this.muted || this.bgmSource || !this.bgmBuffer || !this.bgmFade) return;
+    if (
+      !this.muted &&
+      !this.bgmPaused &&
+      !this.activeVoice &&
+      this.bgmDropTimer === null &&
+      this.stagePlaylist &&
+      this.stageTrackOrder.length > 0 &&
+      (!BGM.startAfterIntro || this.stageRevealed) &&
+      this.ctx?.state === 'running'
+    ) {
+      this.scheduleNextTrackPlayback(0, this.pausedAtSec > 0 ? this.pausedAtSec : undefined);
+    }
+  }
+
+  private scheduleNextTrackPlayback(delayMs: number, explicitOffsetSec?: number) {
+    const pl = this.stagePlaylist;
+    if (!pl || this.stageTrackOrder.length === 0) return;
+
+    this.clearBgmTimers();
+    const epoch = ++this.bgmEpoch;
+    const track = this.stageTrackOrder[this.stageTrackPos % this.stageTrackOrder.length];
+    this.currentTrackMeta = track;
+    this.pendingDropAt = performance.now() + delayMs;
+
+    void this.fetchAndDecodeTrack(track.url).then((buf) => {
+      if (!buf || epoch !== this.bgmEpoch) return;
+      this.notify();
+      if (this.bgmPaused) return;
+      const waitMs = Math.max(0, this.pendingDropAt - performance.now());
+      if (waitMs <= 12) {
+        this.startTrackFromBuffer(track, buf, epoch, explicitOffsetSec);
+      } else {
+        this.bgmDropTimer = window.setTimeout(() => {
+          this.bgmDropTimer = null;
+          this.startTrackFromBuffer(track, buf, epoch, explicitOffsetSec);
+        }, waitMs);
+      }
+    });
+  }
+
+  private startTrackFromBuffer(
+    track: BgmTrackInfo,
+    buf: AudioBuffer,
+    epoch: number,
+    explicitOffsetSec?: number,
+    quickFade = false,
+  ) {
+    if (epoch !== this.bgmEpoch || this.muted || this.bgmPaused) return;
     if (BGM.startAfterIntro && !this.stageRevealed) return;
     const ctx = this.ctx;
-    if (!ctx || ctx.state !== 'running') return;
+    const pl = this.stagePlaylist;
+    if (!ctx || ctx.state !== 'running' || !this.bgmLevel || !this.transitionReverb || !pl) return;
+
+    this.clearBgmTimers();
+    this.cleanupVoice(this.activeVoice);
+    this.pausedAtSec = 0;
+
+    const settings = this.getEffectiveSettings(track);
+    const bounds = this.resolveLoopBounds(buf.duration, settings);
+    const startOffset =
+      explicitOffsetSec !== undefined
+        ? Math.max(0, Math.min(explicitOffsetSec, Math.max(0, bounds.endSec - 0.05)))
+        : bounds.startSec;
 
     const src = ctx.createBufferSource();
-    src.buffer = this.bgmBuffer;
-    this.applyLoopBounds(src, this.bgmBuffer.duration);
+    src.buffer = buf;
+    src.playbackRate.setValueAtTime(settings.playbackRate, ctx.currentTime);
 
+    const hpFilter = ctx.createBiquadFilter();
+    hpFilter.type = 'highpass';
+    hpFilter.frequency.value = settings.highpassHz;
+
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.value = settings.lowpassHz;
+
+    const dryGain = ctx.createGain();
+    dryGain.gain.value = 1;
+
+    const wetGain = ctx.createGain();
+    wetGain.gain.value = settings.reverb * Math.max(0.15, this.targetBgmGain());
+
+    const trackGain = ctx.createGain();
+    trackGain.gain.value = this.clampVol(settings.volume);
+
+    const tailGain = ctx.createGain();
     const t = ctx.currentTime;
-    const fade = Math.max(0.02, BGM.fadeInSec || 0);
-    this.bgmFade.gain.cancelScheduledValues(t);
-    this.bgmFade.gain.setValueAtTime(0.0001, t);
-    this.bgmFade.gain.linearRampToValueAtTime(1, t + fade);
+    const fadeSec = quickFade
+      ? Math.min(0.05, Math.max(0.02, settings.fadeInSec))
+      : Math.max(0.01, settings.fadeInSec);
+
+    if (fadeSec <= 0.025) {
+      tailGain.gain.setValueAtTime(1, t);
+    } else {
+      this.schedulePerceptualFade(tailGain.gain, 0.0001, 1, t, fadeSec);
+    }
+
+    // Route trackGain & tailGain BEFORE dry/wet split so Fade-In and Fade-Out govern 100% of wet reverb too.
+    src.connect(hpFilter);
+    hpFilter.connect(filter);
+    filter.connect(trackGain);
+    trackGain.connect(tailGain);
+    tailGain.connect(dryGain);
+    dryGain.connect(this.bgmLevel);
+    tailGain.connect(wetGain);
+    wetGain.connect(this.transitionReverb);
+
+    const singleLoop = this.isSingleLoopMode();
+    const useNativeLoop = singleLoop && settings.fadeOutSec <= 0.05;
+    if (useNativeLoop) {
+      src.loop = true;
+      src.loopStart = bounds.loopStart;
+      src.loopEnd = bounds.loopEnd;
+    } else {
+      src.loop = false;
+      const nextTrack = singleLoop ? null : this.peekNextTrack();
+      if (nextTrack && buf.duration > 4) {
+        const realLeft = Math.max(0, (bounds.endSec - startOffset) / settings.playbackRate);
+        if (realLeft > 3.5) {
+          this.bgmPrewarmTimer = window.setTimeout(() => {
+            this.bgmPrewarmTimer = null;
+            if (epoch === this.bgmEpoch) void this.fetchAndDecodeTrack(nextTrack.url);
+          }, (realLeft - 3.5) * 1000);
+        }
+      }
+    }
+
+    const voice: BgmVoice = {
+      src,
+      hpFilter,
+      filter,
+      dryGain,
+      wetGain,
+      trackGain,
+      tailGain,
+      track,
+      url: track.url,
+      duration: buf.duration,
+      anchorCtxTime: t,
+      anchorTrackSec: startOffset,
+      rate: settings.playbackRate,
+      singleLoop,
+      looping: useNativeLoop,
+      loopStart: bounds.loopStart,
+      loopEnd: bounds.loopEnd,
+      endSec: bounds.endSec,
+      fadeOutSec: settings.fadeOutSec,
+      fadingOut: false,
+      stopTimer: null,
+    };
 
     src.onended = () => {
-      if (this.bgmSource === src) this.bgmSource = null;
+      if (this.activeVoice !== voice || epoch !== this.bgmEpoch) return;
+      this.clearBgmTimers();
+      this.cleanupVoice(voice);
+      this.activeVoice = null;
+      if (voice.singleLoop && BGM.loop && !voice.looping) {
+        const nextEpoch = ++this.bgmEpoch;
+        this.startTrackFromBuffer(track, buf, nextEpoch, voice.loopStart, false);
+      } else if (!voice.singleLoop && BGM.loop) {
+        this.advancePlaylistCursor(track.id);
+        this.scheduleNextTrackPlayback(0);
+      } else {
+        this.notify();
+      }
     };
-    src.connect(this.bgmFade);
-    src.start(t);
-    this.bgmSource = src;
+
+    this.activeVoice = voice;
+    this.currentTrackMeta = track;
+    src.start(t, startOffset);
+
+    this.bgmMonitorTimer = window.setInterval(() => {
+      const av = this.activeVoice;
+      if (!av || av !== voice || av.looping || !this.ctx) return;
+      const pos = this.getVoicePositionSec(av);
+      const boundary =
+        av.singleLoop && av.anchorTrackSec <= av.loopEnd + 0.08 ? av.loopEnd : av.endSec;
+      const effFadeOut = av.singleLoop
+        ? av.fadeOutSec
+        : av.fadeOutSec > 0.01
+          ? av.fadeOutSec
+          : BGM.trackFadeSec;
+      const maxFadeSpan = Math.max(0.05, boundary - (av.singleLoop ? Math.min(av.anchorTrackSec, av.loopStart) : av.anchorTrackSec));
+      const fadeTrackSpan = Math.min(maxFadeSpan, effFadeOut * av.rate);
+
+      if (!av.fadingOut && effFadeOut > 0.01 && pos >= boundary - fadeTrackSpan) {
+        av.fadingOut = true;
+        const ct = this.ctx.currentTime;
+        const remReal = Math.max(0.04, (boundary - pos) / av.rate);
+        this.schedulePerceptualFade(av.tailGain.gain, av.tailGain.gain.value, 0.0001, ct, remReal);
+      }
+
+      if (pos >= boundary - 0.02) {
+        this.clearBgmTimers();
+        this.cleanupVoice(av);
+        this.activeVoice = null;
+        if (av.singleLoop && BGM.loop) {
+          const nextEpoch = ++this.bgmEpoch;
+          this.startTrackFromBuffer(track, buf, nextEpoch, av.loopStart, false);
+        } else if (BGM.loop) {
+          this.advancePlaylistCursor(track.id);
+          this.scheduleNextTrackPlayback(0);
+        } else {
+          this.notify();
+        }
+      }
+    }, 45);
+
+    this.notify();
+  }
+
+  private peekNextTrack(): BgmTrackInfo | null {
+    const pl = this.stagePlaylist;
+    if (!pl || this.stageTrackOrder.length <= 1) return null;
+    const nextIdx = (this.stageTrackPos + 1) % this.stageTrackOrder.length;
+    return this.stageTrackOrder[nextIdx] ?? null;
+  }
+
+  private advancePlaylistCursor(justFinishedId: string) {
+    const pl = this.stagePlaylist;
+    if (!pl || this.stageTrackOrder.length <= 1) return;
+    if (this.stageTrackPos + 1 < this.stageTrackOrder.length) {
+      this.stageTrackPos++;
+    } else {
+      this.stageTrackPos = 0;
+      if (pl.mode === 'shuffle') {
+        this.stageTrackOrder = this.buildTrackOrder(pl.tracks, 'shuffle', justFinishedId);
+      }
+    }
+  }
+
+  /* --------------------------------------------------- Audio Studio API */
+
+  getStudioState(): AudioStudioSnapshot {
+    const track = this.activeVoice?.track ?? this.currentTrackMeta;
+    const buf = track ? this.bgmCache.get(track.url) : undefined;
+    const durationSec = this.activeVoice?.duration ?? buf?.duration ?? 0;
+    const positionSec = this.activeVoice
+      ? this.getVoicePositionSec(this.activeVoice)
+      : Math.min(durationSec, this.pausedAtSec);
+    const settings = track ? this.getEffectiveSettings(track) : null;
+    const peaks = track && buf ? (this.waveformCache.get(track.url) ?? this.computeWaveformPeaks(track.url, buf)) : [];
+
+    const exported = collectExportableBgmTracks(this.studioOverrides);
+    return {
+      currentStage: this.timelineStageId,
+      effectiveStage: this.stagePlaylist?.stageId ?? this.studioPreviewStage ?? this.timelineStageId,
+      previewStage: this.studioPreviewStage,
+      paused: this.bgmPaused,
+      playing: Boolean(this.activeVoice && !this.bgmPaused && !this.muted),
+      muted: this.muted,
+      ready: this.isReady(),
+      currentTrack: track,
+      poolTracks: this.stagePlaylist?.tracks ?? [],
+      allTracks: listAllBgmTracks(),
+      durationSec,
+      positionSec,
+      settings,
+      hasOverride: Boolean(track && this.studioOverrides.has(track.id)),
+      editedTrackIds: Array.from(this.studioOverrides.keys()),
+      exportableCount: Object.keys(exported).length,
+      waveformPeaks: peaks,
+    };
+  }
+
+  getExportableBgmTracksRecord(): Record<string, BgmTrackSettings> {
+    return collectExportableBgmTracks(this.studioOverrides);
+  }
+
+  exportAllBgmTracksConfig(): string {
+    return formatBgmTracksTsBlock(this.getExportableBgmTracksRecord());
+  }
+
+  setStudioPreviewStage(stageId: BgmStageId | null, withSlowTransition = true) {
+    this.studioPreviewStage = stageId;
+    const target = stageId ?? this.timelineStageId;
+    this.applyStageSelection(target, false, withSlowTransition);
+  }
+
+  testSlowReverbTransition(targetStageId?: BgmStageId) {
+    this.unlock();
+    if (targetStageId) {
+      this.studioPreviewStage = targetStageId;
+    }
+    const target = targetStageId ?? this.studioPreviewStage ?? this.timelineStageId;
+    this.applyStageSelection(target, false, true);
+  }
+
+  selectStudioTrack(trackId: string) {
+    this.unlock();
+    const pl = this.stagePlaylist;
+    if (!pl) return;
+    let idx = this.stageTrackOrder.findIndex((t) => t.id === trackId);
+    if (idx < 0) {
+      const fromAll = listAllBgmTracks().find((t) => t.id === trackId);
+      if (!fromAll) return;
+      this.stageTrackOrder = [fromAll, ...this.stageTrackOrder.filter((t) => t.id !== trackId)];
+      idx = 0;
+    }
+    this.stageTrackPos = idx;
+    this.bgmPaused = false;
+    this.pausedAtSec = 0;
+    this.scheduleNextTrackPlayback(0);
+    this.notify();
+  }
+
+  seekTrack(sec: number, quickFade = true) {
+    this.unlock();
+    const track = this.activeVoice?.track ?? this.currentTrackMeta;
+    if (!track) return;
+    const buf = this.bgmCache.get(track.url);
+    const dur = this.activeVoice?.duration ?? buf?.duration ?? 0;
+    const clamped = Math.max(0, Math.min(sec, Math.max(0, dur - 0.05)));
+
+    if (!buf || this.bgmPaused || this.muted || this.ctx?.state !== 'running') {
+      this.pausedAtSec = clamped;
+      this.notify();
+      return;
+    }
+    const epoch = ++this.bgmEpoch;
+    this.startTrackFromBuffer(track, buf, epoch, clamped, quickFade);
+  }
+
+  togglePlayPause() {
+    this.unlock();
+    if (this.bgmPaused) {
+      this.bgmPaused = false;
+      const track = this.currentTrackMeta;
+      const buf = track ? this.bgmCache.get(track.url) : undefined;
+      if (track && buf && this.ctx?.state === 'running' && !this.muted) {
+        const settings = this.getEffectiveSettings(track);
+        const epoch = ++this.bgmEpoch;
+        const fromStart = this.pausedAtSec <= settings.startSec + 0.05;
+        this.startTrackFromBuffer(track, buf, epoch, this.pausedAtSec, !fromStart);
+      } else {
+        this.maybeStartBgm();
+      }
+      this.notify();
+      return;
+    }
+
+    if (this.activeVoice) {
+      this.pausedAtSec = this.getVoicePositionSec(this.activeVoice);
+      this.clearBgmTimers();
+      this.cleanupVoice(this.activeVoice);
+      this.activeVoice = null;
+    }
+    this.bgmPaused = true;
+    this.notify();
+  }
+
+  restartCurrentTrack() {
+    this.unlock();
+    const track = this.activeVoice?.track ?? this.currentTrackMeta;
+    if (!track) return;
+    const settings = this.getEffectiveSettings(track);
+    this.bgmPaused = false;
+    this.seekTrack(settings.startSec, false);
+  }
+
+  updateTrackStudioSettings(trackId: string, patch: BgmTrackSettings) {
+    const prev = this.studioOverrides.get(trackId) ?? {};
+    const next: BgmTrackSettings = { ...prev, ...patch };
+    this.studioOverrides.set(trackId, next);
+    this.saveStudioOverrides();
+
+    if (this.activeVoice && this.activeVoice.track.id === trackId) {
+      const effective = this.getEffectiveSettings(this.activeVoice.track);
+      this.applyLiveSettingsToVoice(this.activeVoice, effective);
+      const pos = this.getVoicePositionSec(this.activeVoice);
+      const bounds = this.resolveLoopBounds(this.activeVoice.duration, effective);
+      if (pos < bounds.startSec - 0.05 || pos > bounds.endSec + 0.05) {
+        this.seekTrack(bounds.startSec);
+        return;
+      }
+    }
+    this.notify();
+  }
+
+  resetTrackStudioSettings(trackId: string) {
+    this.studioOverrides.delete(trackId);
+    this.saveStudioOverrides();
+    if (this.activeVoice && this.activeVoice.track.id === trackId) {
+      const effective = this.getEffectiveSettings(this.activeVoice.track);
+      this.applyLiveSettingsToVoice(this.activeVoice, effective);
+    }
+    this.notify();
   }
 
   toggleMute(): boolean {

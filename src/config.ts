@@ -76,29 +76,122 @@ export const GLITCH_SCALE = glitchParam === 'off' ? 0 : glitchParam === 'low' ? 
 
 export const SKIP_INTRO = params.get('intro') === 'off';
 export const SKIP_BGM = params.get('bgm') === 'off';
+export const SHOW_STUDIO = params.get('studio') === '1' || params.get('studio') === 'true';
 export const IS_DEMO = demoSeconds > 0;
 
+/** Playlist playback mode when a folder contains 2+ songs (1 song always loops seamlessly). */
+export type BgmPlayMode = 'sequence' | 'shuffle' | 'random-loop';
+
+export type BgmStageId = '14d' | '7d' | '1d' | 'final' | 'zero';
+
+/** Fine-grained DAW-style per-track playback, cut, A-B loop & DSP overrides. */
+export interface BgmTrackSettings {
+  /** Skip the beginning of the file (seconds, e.g. 12.5 skips quiet intro). */
+  startSec?: number;
+  /** End/cut point in seconds (0 or undefined = natural end of track). */
+  endSec?: number;
+  /** A-B loop start point in seconds (defaults to startSec when omitted). */
+  loopStartSec?: number;
+  /** A-B loop end point in seconds (defaults to endSec or track end). */
+  loopEndSec?: number;
+  /** Fade-in duration in seconds on entry. */
+  fadeInSec?: number;
+  /** Fade-out duration in seconds when leaving/ending (non-loop or endSec cut). */
+  fadeOutSec?: number;
+  /** Per-track gain trim multiplier (0.0 .. 2.0, default 1.0). */
+  volume?: number;
+  /** Speed & pitch multiplier (0.5 .. 1.5, default 1.0; e.g. 0.85 for slowed mood). */
+  playbackRate?: number;
+  /** Continuous lush reverb wet mix on this track (0.0 .. 1.0, default 0). */
+  reverb?: number;
+  /** High-pass EQ cutoff in Hz (20 .. 2000, default 20 = off). */
+  highpassHz?: number;
+  /** Low-pass EQ cutoff in Hz (300 .. 20000, default 20000 = open). */
+  lowpassHz?: number;
+}
+
+export interface BgmStageRule {
+  /** Matches folder `src/audio/stage-<id>/`. */
+  id: BgmStageId;
+  /** Active when `remainingMs > minHours * 3600_000` (use -1 for zero overdrive). */
+  minHours: number;
+  /** Loudness multiplier for this stage (e.g. 1.0 normal, 1.15 louder at 0). */
+  volume: number;
+  /** Playback behavior when 2+ songs exist in this stage folder. */
+  mode: BgmPlayMode;
+  /** Optional stage-wide default speed/pitch, reverb, or EQ applied unless overridden per track. */
+  playbackRate?: number;
+  reverb?: number;
+  highpassHz?: number;
+  lowpassHz?: number;
+}
+
 /**
- * Background Music (BGM) & master mix settings — adjust levels right here:
- * Drop your `.wav` file into `src/audio/` (e.g. `src/audio/bgm.wav`) to play & loop automatically.
+ * Background Music (BGM) & master mix settings:
+ * Drop `.wav` files into `src/audio/stage-14d/`, `stage-7d/`, `stage-1d/`, `stage-final/`,
+ * `stage-zero/` (or `src/audio/` root as fallback).
  */
 export const BGM = {
-  /** Music loudness (0.0 = silent, 1.0 = full, supports up to 2.0 for quiet WAV masters). */
+  /** Master music loudness (0.0 = silent, 1.0 = full, supports up to 2.0 for quiet WAV masters). */
   volume: 0.42,
   /** SFX loudness alongside music (0.0 .. 1.0) to balance clock ticks, glitches & bass drops. */
   sfxVolume: 0.66,
-  /** Loop seamlessly from end back to `loopStartSec`. */
+  /** Loop single-track stages or wrap playlists seamlessly. */
   loop: true,
-  /** Loop start point in seconds inside the WAV file (0 = from beginning). */
+  /** Playback mode for fallback tracks placed directly in `src/audio/` root. */
+  defaultMode: 'sequence' as BgmPlayMode,
+  /** Loop start point in seconds inside single-track mode (0 = whole track). */
   loopStartSec: 0,
   /** Optional loop end point in seconds (0 = loop at end of track). */
   loopEndSec: 0,
-  /** Smooth fade-in duration (seconds) when music begins. */
-  fadeInSec: 1.6,
+  /** Smooth fade-in duration (seconds) when the first song starts. */
+  fadeInSec: 1.4,
+  /** Crossfade (seconds) between consecutive tracks inside the same multi-track playlist. */
+  trackFadeSec: 0.85,
   /** Set `true` to wait until the loading intro finishes before starting BGM. */
   startAfterIntro: false,
-  /** Optional explicit URL (e.g. '/audio/bgm.wav'). Leave '' to auto-load any file in `src/audio/`. */
+  /** Optional explicit URL (e.g. '/audio/bgm.wav'). Leave '' to auto-load folders in `src/audio/`. */
   customUrl: '',
+};
+
+/** 5 timeline music stages (evaluated top to bottom). Adjust thresholds, volume & mode here! */
+export const BGM_STAGES: BgmStageRule[] = [
+  { id: '14d', minHours: 14 * 24, volume: 1.0, mode: 'sequence' },
+  { id: '7d', minHours: 7 * 24, volume: 1.0, mode: 'sequence' },
+  { id: '1d', minHours: 1 * 24, volume: 1.0, mode: 'sequence' },
+  { id: 'final', minHours: 0, volume: 1.06, mode: 'sequence' },
+  { id: 'zero', minHours: -1, volume: 1.15, mode: 'sequence' },
+];
+
+/**
+ * Per-track precision studio overrides (key = filename like 'theme.wav' or 'stage-zero/boss.wav').
+ * Tip: Open `?studio=1` (or press Shift+M) on the page to visually scrub, mark A-B loops,
+ * preview EQ/Reverb/Speed, and click "Copy Config" to paste values right here!
+ */
+export const BGM_TRACKS: Record<string, BgmTrackSettings> = {
+  "stage-1d/Phase Shift.flac": { endSec: 98.55, loopStartSec: 6.79, loopEndSec: 94.2, fadeOutSec: 1.65, reverb: 0.25, lowpassHz: 1500 },
+  "stage-7d/Buffer Zone.flac": { startSec: 34.4, endSec: 82.85, loopStartSec: 34.4, fadeOutSec: 1.35, playbackRate: 0.86, reverb: 0.42, highpassHz: 40, lowpassHz: 11000 },
+  "stage-7d/Passing the Torch.flac": { endSec: 121.95, volume: 0.84, playbackRate: 0.8, reverb: 1, lowpassHz: 5000 },
+  "stage-14d/1.Mythical Axiom.flac": { endSec: 187.09, reverb: 0.25, highpassHz: 60, lowpassHz: 1200 },
+  "stage-14d/2.Buffer Zone.flac": { startSec: 28.1, endSec: 82.95, loopStartSec: 35.7, loopEndSec: 82.5, fadeInSec: 3.85, fadeOutSec: 1.65, playbackRate: 0.85, reverb: 0.3 },
+  "stage-final/1.903431135_2.wav": { startSec: 2, endSec: 261.55, loopStartSec: 2, volume: 2, reverb: 0.42, lowpassHz: 2000 },
+  "stage-final/2.34803959_2.wav": { endSec: 232.08, reverb: 1, highpassHz: 60, lowpassHz: 1200 },
+  "stage-zero/1.Virus.flac": { loopStartSec: 18.31, loopEndSec: 101.44, fadeInSec: 2.25, fadeOutSec: 2.05, playbackRate: 0.8, reverb: 1, highpassHz: 40, lowpassHz: 11000 },
+};
+
+/** Tape-Stop Slow+Reverb + Clock Echoes settings when switching between BGM stages. */
+export const BGM_TRANSITION = {
+  enabled: true,
+  /** Total slowdown + clockwork bridge duration (seconds) before dropping into the new stage track. */
+  durationSec: 1.85,
+  /** Target tape-stop playback rate (0.22 = deep slow pitch drop). */
+  minPlaybackRate: 0.22,
+  /** Amount of lush dark reverb send during slowdown (0..1). */
+  reverbSend: 0.95,
+  /** Low-pass warmth cutoff at peak slowdown (Hz). */
+  lowpassEndHz: 620,
+  /** Number of echoing slowing-down clock hits in the reverb gap. */
+  clockHits: 3,
 };
 
 /**
