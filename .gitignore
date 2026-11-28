@@ -1,0 +1,12 @@
+# Dependencies & build output
+node_modules/
+dist/
+tsconfig.tsbuildinfo
+
+# Local extracted reference clips and frames (215 MB)
+reference_frames/
+
+# Logs & OS files
+*.log
+.DS_Store
+Thumbs.db
