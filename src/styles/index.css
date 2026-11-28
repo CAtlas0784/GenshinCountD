@@ -397,6 +397,13 @@ body {
   border-color: rgba(185, 216, 255, 0.28);
 }
 
+.sfx-toggle[data-awaiting="true"] {
+  color: rgba(235, 246, 255, 0.94);
+  border-color: rgba(175, 218, 255, 0.56);
+  background: rgba(20, 36, 64, 0.45);
+  box-shadow: 0 0 18px rgba(145, 200, 255, 0.22);
+}
+
 .intro-flash {
   position: fixed;
   inset: 0;

@@ -55,9 +55,8 @@ export function IntroGate({ reduced, onDone }: { reduced: boolean; onDone: () =>
     return () => timers.forEach((timer) => clearTimeout(timer));
   }, [reduced]);
 
-  const skip = () => {
+  const activateAudioOnly = () => {
     sfx.unlock();
-    doneRef.current();
   };
 
   useEffect(() => {
@@ -73,8 +72,7 @@ export function IntroGate({ reduced, onDone }: { reduced: boolean; onDone: () =>
         return;
       }
       if (event.key === 'Enter' || event.key === ' ' || event.key === 'Escape') {
-        event.preventDefault();
-        skip();
+        activateAudioOnly();
       }
     };
     window.addEventListener('keydown', onKey);
@@ -85,7 +83,7 @@ export function IntroGate({ reduced, onDone }: { reduced: boolean; onDone: () =>
   const isWhiteout = stage >= 6;
 
   return (
-    <div className="intro" onClick={skip} role="presentation">
+    <div className="intro" onClick={activateAudioOnly} role="presentation">
       <div className="absolute inset-0 bg-black" />
       <div
         className="absolute inset-0"
@@ -304,17 +302,6 @@ export function IntroGate({ reduced, onDone }: { reduced: boolean; onDone: () =>
             'radial-gradient(circle at 50% 46%, #ffffff 0%, #fff6e0 30%, #ffe4b8 54%, #ffd9f2 76%, #e6f2ff 100%)',
         }}
       />
-
-      <button
-        type="button"
-        className="intro-skip"
-        onClick={(event) => {
-          event.stopPropagation();
-          skip();
-        }}
-      >
-        SKIP
-      </button>
     </div>
   );
 }

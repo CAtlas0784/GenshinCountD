@@ -1200,6 +1200,10 @@ export function StageCanvas({
         nextSweepAt = now + sweepIntervalMs(tension, zero);
       }
 
+      if (import.meta.env.DEV && !zero && remaining > 3500 && !climax.active && climax.done) {
+        climax.done = false;
+      }
+
       if (isRevealed && wasPositive && zero && !climax.done && !reducedRef.current) {
         climax.active = true;
         climax.elapsed = 0;
@@ -1426,16 +1430,16 @@ export function StageCanvas({
     };
     const onKey = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null;
-      if (
+      const isTextTyping =
         target &&
-        (target.tagName === 'INPUT' ||
-          target.tagName === 'SELECT' ||
-          target.tagName === 'TEXTAREA' ||
-          target.isContentEditable)
-      ) {
+        (target.tagName === 'TEXTAREA' ||
+          target.isContentEditable ||
+          (target.tagName === 'INPUT' && (target as HTMLInputElement).type !== 'range') ||
+          (target.tagName === 'SELECT' && !event.shiftKey));
+      if (isTextTyping) {
         return;
       }
-      if (event.key === 'g' || event.key === 'G') {
+      if (event.code === 'KeyG') {
         const isZero = remainingMs() <= 0;
         const order: ZoomPunchStyle[] = ['dark_zoom', 'invert_zoom', 'star_chaos', 'crimson_zoom'];
         if (event.shiftKey) {

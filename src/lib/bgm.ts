@@ -1,3 +1,4 @@
+import { BGM_FILE_DURATIONS } from 'virtual:bgm-durations';
 import {
   BGM,
   BGM_STAGES,
@@ -175,6 +176,36 @@ export function hasAnyBgmTrack(): boolean {
 }
 
 export type EffectiveTrackSettings = EffectiveTrackSettingsShape;
+
+export function getTrackKnownDuration(
+  trackId: string,
+  runtimeDurations?: ReadonlyMap<string, number>,
+): number | undefined {
+  const fromRuntime = runtimeDurations?.get(trackId);
+  if (typeof fromRuntime === 'number' && Number.isFinite(fromRuntime) && fromRuntime > 0.1) {
+    return fromRuntime;
+  }
+  const fromManifest = BGM_FILE_DURATIONS[trackId];
+  return typeof fromManifest === 'number' && Number.isFinite(fromManifest) && fromManifest > 0.1
+    ? fromManifest
+    : undefined;
+}
+
+export function resolveTrackBounds(
+  duration: number,
+  settings: EffectiveTrackSettings,
+): { startSec: number; endSec: number; loopStart: number; loopEnd: number } {
+  const safeDur = Math.max(0.05, duration);
+  const startSec = Math.min(settings.startSec, Math.max(0, safeDur - 0.1));
+  const endSec =
+    settings.endSec > startSec + 0.05 && settings.endSec <= safeDur ? settings.endSec : safeDur;
+  const loopStart = Math.max(0, Math.min(settings.loopStartSec, Math.max(0, endSec - 0.05)));
+  const loopEnd =
+    settings.loopEndSec > loopStart + 0.05 && settings.loopEndSec <= endSec
+      ? settings.loopEndSec
+      : endSec;
+  return { startSec, endSec, loopStart, loopEnd };
+}
 
 /**
  * Merge Global BGM -> Stage Rule -> `BGM_TRACKS[id | name]` -> live Studio override.

@@ -260,6 +260,8 @@ export function AudioStudio({ onClose }: { onClose: () => void }) {
   const [snap, setSnap] = useState<AudioStudioSnapshot>(() => sfx.getStudioState());
   const [copied, setCopied] = useState(false);
   const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
+  const [customTimeText, setCustomTimeText] = useState('');
+  const [customTimeErr, setCustomTimeErr] = useState(false);
 
   useEffect(() => {
     const sync = () => setSnap(sfx.getStudioState());
@@ -406,6 +408,83 @@ export function AudioStudio({ onClose }: { onClose: () => void }) {
         </div>
       ) : (
         <div className="space-y-3">
+          {/* Dev Synced Time-Travel Bar */}
+          <div className="flex flex-wrap items-center justify-between gap-1.5 rounded border border-sky-200/10 bg-black/35 px-2.5 py-1.5">
+            <span className="text-[9px] tracking-[0.2em] text-slate-400">
+              SYNC TIME TEST (Shift+1..6 / 0 / T)
+            </span>
+            <div className="flex flex-wrap items-center gap-1">
+              {[
+                { label: '15D', ms: 15 * 86_400_000 },
+                { label: '10D', ms: 10 * 86_400_000 },
+                { label: '3D', ms: 3 * 86_400_000 },
+                { label: '2H', ms: 2 * 3_600_000 },
+                { label: '12S→0', ms: 12_000 },
+                { label: '0S', ms: 0 },
+              ].map((p) => (
+                <button
+                  key={p.label}
+                  type="button"
+                  onClick={() => sfx.setSyncedDevRemainingMs(p.ms)}
+                  className="rounded border border-slate-200/15 px-1.5 py-0.5 text-[9px] text-sky-200 hover:border-sky-300/45 hover:bg-sky-400/15"
+                >
+                  {p.label}
+                </button>
+              ))}
+              <button
+                type="button"
+                onClick={() => sfx.adjustSyncedDevRemainingMs(-10_000)}
+                className="rounded border border-slate-200/15 px-1.5 py-0.5 text-[9px] text-slate-300 hover:border-sky-300/45"
+              >
+                -10s
+              </button>
+              <button
+                type="button"
+                onClick={() => sfx.adjustSyncedDevRemainingMs(10_000)}
+                className="rounded border border-slate-200/15 px-1.5 py-0.5 text-[9px] text-slate-300 hover:border-sky-300/45"
+              >
+                +10s
+              </button>
+              <button
+                type="button"
+                onClick={() => sfx.setSyncedDevRemainingMs(null)}
+                className="rounded border border-emerald-300/30 bg-emerald-500/10 px-1.5 py-0.5 text-[9px] text-emerald-200 hover:bg-emerald-500/20"
+              >
+                REAL
+              </button>
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const r = sfx.applyCustomDevTimeInput(customTimeText);
+                  setCustomTimeErr(!r.ok);
+                }}
+                className="ml-1 flex items-center gap-1"
+              >
+                <input
+                  type="text"
+                  value={customTimeText}
+                  onChange={(e) => {
+                    setCustomTimeText(e.target.value);
+                    if (customTimeErr) setCustomTimeErr(false);
+                  }}
+                  placeholder="45s / 14:00:00:10"
+                  title="พิมพ์เวลาเช่น 45s, 2h30m, 14:00:00:10, 2026-12-02 10:59:50, real"
+                  className={`w-32 rounded border bg-[#05070e] px-1.5 py-0.5 text-[9px] text-sky-100 placeholder:text-slate-500 focus:outline-none ${
+                    customTimeErr
+                      ? 'border-rose-400/80'
+                      : 'border-slate-200/20 focus:border-sky-300/50'
+                  }`}
+                />
+                <button
+                  type="submit"
+                  className="rounded border border-sky-300/40 bg-sky-500/20 px-1.5 py-0.5 text-[9px] text-sky-100 hover:bg-sky-500/35"
+                >
+                  GO
+                </button>
+              </form>
+            </div>
+          </div>
+
           {/* Transport + Track Picker */}
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">

@@ -1,6 +1,9 @@
 import {
   BGM,
   BGM_TRANSITION,
+  DEFAULT_TARGET_MS,
+  HAS_CUSTOM_TIME,
+  SHOW_STUDIO,
   TIME_SCALE,
   type BgmPlayMode,
   type BgmStageId,
@@ -11,14 +14,22 @@ import {
   listAllBgmTracks,
   mergeTrackSettings,
   resolveStagePlaylist,
+  resolveTrackBounds,
   type BgmTrackInfo,
   type EffectiveTrackSettings,
   type ResolvedPlaylist,
 } from './bgm';
+import { resolveSyncedBgmTarget } from './bgmSync';
+import {
+  getDevTargetOverrideMs,
+  getEffectiveTargetMs,
+  parseCustomSyncTimeInput,
+  setDevTargetOverrideMs,
+  subscribeClockSync,
+  syncedNowMs,
+} from './clockSync';
 import { formatBgmTracksTsBlock } from './trackFormat';
 import type { ScreenGlitchKind } from '../components/stage/glitchEngine';
-
-const STUDIO_STORAGE_KEY = 'genshin73_audio_studio_v1';
 
 interface BgmVoice {
   src: AudioBufferSourceNode;
@@ -64,6 +75,30 @@ export interface AudioStudioSnapshot {
   waveformPeaks: number[];
 }
 
+type DevStudioHmrMsg =
+  | { type: 'request' }
+  | {
+      type: 'hello';
+      overrides: Record<string, BgmTrackSettings>;
+      previewStage: BgmStageId | null;
+      targetMs: number | null;
+    }
+  | {
+      type: 'snapshot';
+      overrides: Record<string, BgmTrackSettings>;
+      previewStage: BgmStageId | null;
+      targetMs?: number | null;
+    }
+  | { type: 'patch'; trackId: string; settings: BgmTrackSettings }
+  | { type: 'reset'; trackId: string }
+  | { type: 'stage'; stageId: BgmStageId | null; withSlow: boolean }
+  | { type: 'slow-reverb'; stageId?: BgmStageId }
+  | { type: 'select-track'; trackId: string }
+  | { type: 'seek'; sec: number; quickFade: boolean }
+  | { type: 'pause'; paused: boolean; posSec: number }
+  | { type: 'restart' }
+  | { type: 'time-target'; targetMs: number | null };
+
 /**
  * Procedural Web Audio synthesizer + multi-stage DAW-capable BGM player:
  * - Supports 5 timeline stage folders in `src/audio/`, multi-track playlists,
@@ -89,9 +124,13 @@ class SoundEngine {
   private tockBufs: AudioBuffer[] = [];
   private noiseBuf: AudioBuffer | null = null;
   private bgmCache = new Map<string, AudioBuffer>();
+  private runtimeDurations = new Map<string, number>();
   private waveformCache = new Map<string, number[]>();
   private studioOverrides = new Map<string, BgmTrackSettings>();
   private studioPreviewStage: BgmStageId | null = null;
+  private manualStudioControl = false;
+  private patchBroadcastTimers = new Map<string, number>();
+  private lastSyncCheckAt = 0;
   private timelineStageId: BgmStageId = '14d';
   private stagePlaylist: ResolvedPlaylist | null = null;
   private stageTrackOrder: BgmTrackInfo[] = [];
@@ -114,7 +153,16 @@ class SoundEngine {
 
   constructor() {
     if (typeof window !== 'undefined') {
-      this.loadStudioOverrides();
+      if (import.meta.env.DEV) {
+        this.loadStudioOverrides();
+        this.setupDevHmrSync();
+      }
+      subscribeClockSync(() => this.reconcileActiveSync());
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') {
+          this.reconcileActiveSync();
+        }
+      });
       this.tryAutoStart();
       const unlockOnGesture = () => {
         this.unlock();
@@ -126,8 +174,9 @@ class SoundEngine {
   }
 
   private loadStudioOverrides() {
+    if (!import.meta.env.DEV) return;
     try {
-      const raw = window.localStorage.getItem(STUDIO_STORAGE_KEY);
+      const raw = window.localStorage.getItem('genshin73_audio_studio_v1');
       if (!raw) return;
       const parsed = JSON.parse(raw) as Record<string, BgmTrackSettings>;
       for (const [k, v] of Object.entries(parsed)) {
@@ -139,10 +188,11 @@ class SoundEngine {
   }
 
   private saveStudioOverrides() {
+    if (!import.meta.env.DEV) return;
     try {
       const obj: Record<string, BgmTrackSettings> = {};
       for (const [k, v] of this.studioOverrides.entries()) obj[k] = v;
-      window.localStorage.setItem(STUDIO_STORAGE_KEY, JSON.stringify(obj));
+      window.localStorage.setItem('genshin73_audio_studio_v1', JSON.stringify(obj));
     } catch {
       // ignore storage quota
     }
@@ -524,7 +574,7 @@ class SoundEngine {
 
   private getEffectiveSettings(track: BgmTrackInfo): EffectiveTrackSettings {
     const stageRule = this.stagePlaylist?.stageRule;
-    const override = this.studioOverrides.get(track.id);
+    const override = import.meta.env.DEV ? this.studioOverrides.get(track.id) : undefined;
     return mergeTrackSettings(track, stageRule, override);
   }
 
@@ -619,16 +669,42 @@ class SoundEngine {
     duration: number,
     settings: EffectiveTrackSettings,
   ): { startSec: number; endSec: number; loopStart: number; loopEnd: number } {
-    const safeDur = Math.max(0.05, duration);
-    const startSec = Math.min(settings.startSec, Math.max(0, safeDur - 0.1));
-    const endSec =
-      settings.endSec > startSec + 0.05 && settings.endSec <= safeDur ? settings.endSec : safeDur;
-    const loopStart = Math.max(0, Math.min(settings.loopStartSec, Math.max(0, endSec - 0.05)));
-    const loopEnd =
-      settings.loopEndSec > loopStart + 0.05 && settings.loopEndSec <= endSec
-        ? settings.loopEndSec
-        : endSec;
-    return { startSec, endSec, loopStart, loopEnd };
+    return resolveTrackBounds(duration, settings);
+  }
+
+  private isClockSyncActive(): boolean {
+    return (
+      BGM.syncToClock &&
+      TIME_SCALE === 1 &&
+      !HAS_CUSTOM_TIME &&
+      this.studioPreviewStage === null &&
+      !this.manualStudioControl
+    );
+  }
+
+  private reconcileVoiceWithClock(av: BgmVoice) {
+    const pl = this.stagePlaylist;
+    if (!pl || !this.isClockSyncActive() || av.fadingOut) return;
+    const targetMs = getEffectiveTargetMs(DEFAULT_TARGET_MS);
+    const expected = resolveSyncedBgmTarget(pl, syncedNowMs(), targetMs, this.runtimeDurations);
+    if (!expected || expected.inBridgeDelayMs > 0) return;
+
+    if (expected.track.id !== av.track.id) {
+      this.scheduleNextTrackPlayback(0);
+      return;
+    }
+
+    const pos = this.getVoicePositionSec(av);
+    const driftSec = Math.abs(pos - expected.offsetSec);
+    if (driftSec > 0.45 * av.rate && av.src.buffer) {
+      const epoch = ++this.bgmEpoch;
+      this.startTrackFromBuffer(av.track, av.src.buffer, epoch, expected.offsetSec, true);
+    }
+  }
+
+  private reconcileActiveSync() {
+    if (!this.activeVoice || this.bgmPaused || this.muted || this.ctx?.state !== 'running') return;
+    this.reconcileVoiceWithClock(this.activeVoice);
   }
 
   private isSingleLoopMode(): boolean {
@@ -787,9 +863,19 @@ class SoundEngine {
       return;
     }
 
-    this.stageTrackOrder = this.buildTrackOrder(nextPl.tracks, nextPl.mode);
-    this.stageTrackPos = 0;
-    this.currentTrackMeta = this.stageTrackOrder[0] ?? null;
+    const targetMs = getEffectiveTargetMs(DEFAULT_TARGET_MS);
+    const syncPreview = this.isClockSyncActive()
+      ? resolveSyncedBgmTarget(nextPl, syncedNowMs(), targetMs, this.runtimeDurations)
+      : null;
+    if (syncPreview) {
+      this.stageTrackOrder = syncPreview.trackOrder;
+      this.stageTrackPos = syncPreview.trackIndex;
+      this.currentTrackMeta = syncPreview.track;
+    } else {
+      this.stageTrackOrder = this.buildTrackOrder(nextPl.tracks, nextPl.mode);
+      this.stageTrackPos = 0;
+      this.currentTrackMeta = this.stageTrackOrder[0] ?? null;
+    }
 
     const nowMs = performance.now();
     const oldVoice = this.activeVoice;
@@ -1013,21 +1099,64 @@ class SoundEngine {
 
     this.clearBgmTimers();
     const epoch = ++this.bgmEpoch;
-    const track = this.stageTrackOrder[this.stageTrackPos % this.stageTrackOrder.length];
+    const syncMode = explicitOffsetSec === undefined && this.isClockSyncActive();
+    const activeTargetMs = getEffectiveTargetMs(DEFAULT_TARGET_MS);
+    const syncTarget = syncMode
+      ? resolveSyncedBgmTarget(pl, syncedNowMs(), activeTargetMs, this.runtimeDurations)
+      : null;
+
+    if (syncTarget) {
+      this.stageTrackOrder = syncTarget.trackOrder;
+      this.stageTrackPos = syncTarget.trackIndex;
+    }
+
+    const track =
+      syncTarget?.track ?? this.stageTrackOrder[this.stageTrackPos % this.stageTrackOrder.length];
+    const effectiveDelay = syncTarget ? Math.max(delayMs, syncTarget.inBridgeDelayMs) : delayMs;
+
     this.currentTrackMeta = track;
-    this.pendingDropAt = performance.now() + delayMs;
+    this.pendingDropAt = performance.now() + effectiveDelay;
 
     void this.fetchAndDecodeTrack(track.url).then((buf) => {
       if (!buf || epoch !== this.bgmEpoch) return;
+      this.runtimeDurations.set(track.id, buf.duration);
       this.notify();
       if (this.bgmPaused) return;
+
+      const launchAligned = () => {
+        if (epoch !== this.bgmEpoch || this.bgmPaused || this.muted) return;
+        if (syncMode && this.isClockSyncActive()) {
+          const fresh = resolveSyncedBgmTarget(
+            pl,
+            syncedNowMs(),
+            getEffectiveTargetMs(DEFAULT_TARGET_MS),
+            this.runtimeDurations,
+          );
+          if (fresh) {
+            if (fresh.inBridgeDelayMs > 25) {
+              this.scheduleNextTrackPlayback(fresh.inBridgeDelayMs);
+              return;
+            }
+            if (fresh.track.id !== track.id) {
+              this.scheduleNextTrackPlayback(0);
+              return;
+            }
+            this.stageTrackOrder = fresh.trackOrder;
+            this.stageTrackPos = fresh.trackIndex;
+            this.startTrackFromBuffer(track, buf, epoch, fresh.offsetSec, false);
+            return;
+          }
+        }
+        this.startTrackFromBuffer(track, buf, epoch, explicitOffsetSec);
+      };
+
       const waitMs = Math.max(0, this.pendingDropAt - performance.now());
       if (waitMs <= 12) {
-        this.startTrackFromBuffer(track, buf, epoch, explicitOffsetSec);
+        launchAligned();
       } else {
         this.bgmDropTimer = window.setTimeout(() => {
           this.bgmDropTimer = null;
-          this.startTrackFromBuffer(track, buf, epoch, explicitOffsetSec);
+          launchAligned();
         }, waitMs);
       }
     });
@@ -1166,7 +1295,16 @@ class SoundEngine {
 
     this.bgmMonitorTimer = window.setInterval(() => {
       const av = this.activeVoice;
-      if (!av || av !== voice || av.looping || !this.ctx) return;
+      if (!av || av !== voice || !this.ctx) return;
+
+      const nowPerf = performance.now();
+      if (this.isClockSyncActive() && !av.fadingOut && nowPerf - this.lastSyncCheckAt >= 1500) {
+        this.lastSyncCheckAt = nowPerf;
+        this.reconcileVoiceWithClock(av);
+        if (this.activeVoice !== av) return;
+      }
+
+      if (av.looping) return;
       const pos = this.getVoicePositionSec(av);
       const boundary =
         av.singleLoop && av.anchorTrackSec <= av.loopEnd + 0.08 ? av.loopEnd : av.endSec;
@@ -1189,7 +1327,9 @@ class SoundEngine {
         this.clearBgmTimers();
         this.cleanupVoice(av);
         this.activeVoice = null;
-        if (av.singleLoop && BGM.loop) {
+        if (this.isClockSyncActive() && BGM.loop) {
+          this.scheduleNextTrackPlayback(0);
+        } else if (av.singleLoop && BGM.loop) {
           const nextEpoch = ++this.bgmEpoch;
           this.startTrackFromBuffer(track, buf, nextEpoch, av.loopStart, false);
         } else if (BGM.loop) {
@@ -1227,6 +1367,27 @@ class SoundEngine {
   /* --------------------------------------------------- Audio Studio API */
 
   getStudioState(): AudioStudioSnapshot {
+    if (!import.meta.env.DEV) {
+      return {
+        currentStage: this.timelineStageId,
+        effectiveStage: this.stagePlaylist?.stageId ?? this.timelineStageId,
+        previewStage: null,
+        paused: this.bgmPaused,
+        playing: Boolean(this.activeVoice && !this.bgmPaused && !this.muted),
+        muted: this.muted,
+        ready: this.isReady(),
+        currentTrack: null,
+        poolTracks: [],
+        allTracks: [],
+        durationSec: 0,
+        positionSec: 0,
+        settings: null,
+        hasOverride: false,
+        editedTrackIds: [],
+        exportableCount: 0,
+        waveformPeaks: [],
+      };
+    }
     const track = this.activeVoice?.track ?? this.currentTrackMeta;
     const buf = track ? this.bgmCache.get(track.url) : undefined;
     const durationSec = this.activeVoice?.duration ?? buf?.duration ?? 0;
@@ -1259,30 +1420,174 @@ class SoundEngine {
   }
 
   getExportableBgmTracksRecord(): Record<string, BgmTrackSettings> {
+    if (!import.meta.env.DEV) return {};
     return collectExportableBgmTracks(this.studioOverrides);
   }
 
   exportAllBgmTracksConfig(): string {
+    if (!import.meta.env.DEV) return '';
     return formatBgmTracksTsBlock(this.getExportableBgmTracksRecord());
   }
 
-  setStudioPreviewStage(stageId: BgmStageId | null, withSlowTransition = true) {
+  private emitDevStudioMsg(msg: DevStudioHmrMsg) {
+    if (import.meta.env.DEV && import.meta.hot) {
+      import.meta.hot.send('studio:sync', msg);
+    }
+  }
+
+  private setupDevHmrSync() {
+    if (!import.meta.env.DEV || !import.meta.hot) return;
+    import.meta.hot.on('studio:sync', (raw: unknown) => {
+      if (!raw || typeof raw !== 'object') return;
+      this.handleRemoteStudioSync(raw as DevStudioHmrMsg);
+    });
+
+    const announce = () => {
+      const curTarget = getDevTargetOverrideMs();
+      if (
+        SHOW_STUDIO &&
+        (this.studioOverrides.size > 0 || this.studioPreviewStage !== null || curTarget !== null)
+      ) {
+        const obj: Record<string, BgmTrackSettings> = {};
+        for (const [k, v] of this.studioOverrides.entries()) obj[k] = v;
+        this.emitDevStudioMsg({
+          type: 'hello',
+          overrides: obj,
+          previewStage: this.studioPreviewStage,
+          targetMs: curTarget,
+        });
+      } else {
+        this.emitDevStudioMsg({ type: 'request' });
+      }
+    };
+    import.meta.hot.on('vite:ws:connect', announce);
+    window.setTimeout(announce, 180);
+  }
+
+  private applySyncedDevTargetMsLocal(targetMs: number | null, broadcast: boolean) {
+    if (!import.meta.env.DEV) return;
+    setDevTargetOverrideMs(targetMs);
+    this.studioPreviewStage = null;
+    this.manualStudioControl = false;
+    this.bgmPaused = false;
+    this.notify();
+    if (this.activeVoice && this.stagePlaylist) {
+      this.reconcileVoiceWithClock(this.activeVoice);
+    }
+    if (broadcast) {
+      this.emitDevStudioMsg({ type: 'time-target', targetMs });
+    }
+  }
+
+  /** Jump BOTH desktop and synced LAN mobile clients to an exact shared remaining duration (`null` = live real release). */
+  setSyncedDevRemainingMs(remainingMsVal: number | null) {
+    if (!import.meta.env.DEV) return;
+    const nextTarget = remainingMsVal === null ? null : Math.round(syncedNowMs() + remainingMsVal);
+    this.applySyncedDevTargetMsLocal(nextTarget, true);
+  }
+
+  /** Nudge active synced dev countdown by `deltaMs` (both desktop and LAN mobile stay locked in step). */
+  adjustSyncedDevRemainingMs(deltaMs: number) {
+    if (!import.meta.env.DEV) return;
+    const baseTarget = getEffectiveTargetMs(DEFAULT_TARGET_MS);
+    const curRemaining = Math.max(0, baseTarget - syncedNowMs());
+    const nextTarget = Math.round(syncedNowMs() + Math.max(0, curRemaining + deltaMs));
+    this.applySyncedDevTargetMsLocal(nextTarget, true);
+  }
+
+  /** Parse custom duration/clock/date input and broadcast synced target across dev devices. */
+  applyCustomDevTimeInput(raw: string): { ok: true; label: string } | { ok: false } {
+    if (!import.meta.env.DEV) return { ok: false };
+    const parsed = parseCustomSyncTimeInput(raw, syncedNowMs());
+    if (!parsed) return { ok: false };
+    if (parsed.kind === 'real') {
+      this.applySyncedDevTargetMsLocal(null, true);
+      return { ok: true, label: 'REAL RELEASE' };
+    }
+    this.applySyncedDevTargetMsLocal(Math.round(parsed.targetMs), true);
+    return { ok: true, label: parsed.label };
+  }
+
+  private handleRemoteStudioSync(msg: DevStudioHmrMsg) {
+    if (!import.meta.env.DEV) return;
+    switch (msg.type) {
+      case 'snapshot':
+      case 'hello': {
+        for (const [id, cfg] of Object.entries(msg.overrides)) {
+          this.studioOverrides.set(id, cfg);
+        }
+        if (msg.targetMs !== undefined) {
+          setDevTargetOverrideMs(msg.targetMs);
+        }
+        if (msg.previewStage !== undefined && msg.previewStage !== this.studioPreviewStage) {
+          this.manualStudioControl = msg.previewStage !== null;
+          this.studioPreviewStage = msg.previewStage;
+          this.applyStageSelection(msg.previewStage ?? this.timelineStageId, false, false);
+        } else if (this.activeVoice) {
+          const effective = this.getEffectiveSettings(this.activeVoice.track);
+          this.applyLiveSettingsToVoice(this.activeVoice, effective);
+        }
+        this.notify();
+        break;
+      }
+      case 'time-target':
+        this.applySyncedDevTargetMsLocal(msg.targetMs, false);
+        break;
+      case 'patch':
+        this.applyTrackPatchLocal(msg.trackId, msg.settings, false);
+        break;
+      case 'reset':
+        this.resetTrackStudioLocal(msg.trackId, false);
+        break;
+      case 'stage':
+        this.setStudioPreviewStageLocal(msg.stageId, msg.withSlow, false);
+        break;
+      case 'slow-reverb':
+        this.testSlowReverbTransitionLocal(msg.stageId, false);
+        break;
+      case 'select-track':
+        this.selectStudioTrackLocal(msg.trackId, false);
+        break;
+      case 'seek':
+        this.seekTrackLocal(msg.sec, msg.quickFade, false);
+        break;
+      case 'pause':
+        this.applyPauseStateLocal(msg.paused, msg.posSec, false);
+        break;
+      case 'restart':
+        this.restartCurrentTrackLocal(false);
+        break;
+    }
+  }
+
+  private setStudioPreviewStageLocal(
+    stageId: BgmStageId | null,
+    withSlowTransition: boolean,
+    broadcast: boolean,
+  ) {
+    if (stageId === null) this.manualStudioControl = false;
+    else this.manualStudioControl = true;
     this.studioPreviewStage = stageId;
     const target = stageId ?? this.timelineStageId;
     this.applyStageSelection(target, false, withSlowTransition);
+    if (broadcast) {
+      this.emitDevStudioMsg({ type: 'stage', stageId, withSlow: withSlowTransition });
+    }
   }
 
-  testSlowReverbTransition(targetStageId?: BgmStageId) {
-    this.unlock();
+  private testSlowReverbTransitionLocal(targetStageId: BgmStageId | undefined, broadcast: boolean) {
     if (targetStageId) {
       this.studioPreviewStage = targetStageId;
     }
     const target = targetStageId ?? this.studioPreviewStage ?? this.timelineStageId;
     this.applyStageSelection(target, false, true);
+    if (broadcast) {
+      this.emitDevStudioMsg({ type: 'slow-reverb', stageId: targetStageId });
+    }
   }
 
-  selectStudioTrack(trackId: string) {
-    this.unlock();
+  private selectStudioTrackLocal(trackId: string, broadcast: boolean) {
+    this.manualStudioControl = true;
     const pl = this.stagePlaylist;
     if (!pl) return;
     let idx = this.stageTrackOrder.findIndex((t) => t.id === trackId);
@@ -1297,10 +1602,13 @@ class SoundEngine {
     this.pausedAtSec = 0;
     this.scheduleNextTrackPlayback(0);
     this.notify();
+    if (broadcast) {
+      this.emitDevStudioMsg({ type: 'select-track', trackId });
+    }
   }
 
-  seekTrack(sec: number, quickFade = true) {
-    this.unlock();
+  private seekTrackLocal(sec: number, quickFade: boolean, broadcast: boolean) {
+    this.manualStudioControl = true;
     const track = this.activeVoice?.track ?? this.currentTrackMeta;
     if (!track) return;
     const buf = this.bgmCache.get(track.url);
@@ -1310,16 +1618,20 @@ class SoundEngine {
     if (!buf || this.bgmPaused || this.muted || this.ctx?.state !== 'running') {
       this.pausedAtSec = clamped;
       this.notify();
-      return;
+    } else {
+      const epoch = ++this.bgmEpoch;
+      this.startTrackFromBuffer(track, buf, epoch, clamped, quickFade);
     }
-    const epoch = ++this.bgmEpoch;
-    this.startTrackFromBuffer(track, buf, epoch, clamped, quickFade);
+    if (broadcast) {
+      this.emitDevStudioMsg({ type: 'seek', sec: clamped, quickFade });
+    }
   }
 
-  togglePlayPause() {
-    this.unlock();
-    if (this.bgmPaused) {
+  private applyPauseStateLocal(nextPaused: boolean, explicitPosSec: number | undefined, broadcast: boolean) {
+    this.manualStudioControl = true;
+    if (!nextPaused) {
       this.bgmPaused = false;
+      if (explicitPosSec !== undefined) this.pausedAtSec = explicitPosSec;
       const track = this.currentTrackMeta;
       const buf = track ? this.bgmCache.get(track.url) : undefined;
       if (track && buf && this.ctx?.state === 'running' && !this.muted) {
@@ -1331,33 +1643,53 @@ class SoundEngine {
         this.maybeStartBgm();
       }
       this.notify();
+      if (broadcast) {
+        this.emitDevStudioMsg({ type: 'pause', paused: false, posSec: this.pausedAtSec });
+      }
       return;
     }
 
     if (this.activeVoice) {
-      this.pausedAtSec = this.getVoicePositionSec(this.activeVoice);
+      this.pausedAtSec = explicitPosSec ?? this.getVoicePositionSec(this.activeVoice);
       this.clearBgmTimers();
       this.cleanupVoice(this.activeVoice);
       this.activeVoice = null;
+    } else if (explicitPosSec !== undefined) {
+      this.pausedAtSec = explicitPosSec;
     }
     this.bgmPaused = true;
     this.notify();
+    if (broadcast) {
+      this.emitDevStudioMsg({ type: 'pause', paused: true, posSec: this.pausedAtSec });
+    }
   }
 
-  restartCurrentTrack() {
-    this.unlock();
+  private restartCurrentTrackLocal(broadcast: boolean) {
+    this.manualStudioControl = true;
     const track = this.activeVoice?.track ?? this.currentTrackMeta;
     if (!track) return;
     const settings = this.getEffectiveSettings(track);
     this.bgmPaused = false;
-    this.seekTrack(settings.startSec, false);
+    this.seekTrackLocal(settings.startSec, false, false);
+    if (broadcast) {
+      this.emitDevStudioMsg({ type: 'restart' });
+    }
   }
 
-  updateTrackStudioSettings(trackId: string, patch: BgmTrackSettings) {
+  private applyTrackPatchLocal(trackId: string, patch: BgmTrackSettings, broadcast: boolean) {
+    if (
+      patch.startSec !== undefined ||
+      patch.endSec !== undefined ||
+      patch.loopStartSec !== undefined ||
+      patch.loopEndSec !== undefined ||
+      patch.playbackRate !== undefined
+    ) {
+      this.manualStudioControl = true;
+    }
     const prev = this.studioOverrides.get(trackId) ?? {};
     const next: BgmTrackSettings = { ...prev, ...patch };
     this.studioOverrides.set(trackId, next);
-    this.saveStudioOverrides();
+    if (broadcast) this.saveStudioOverrides();
 
     if (this.activeVoice && this.activeVoice.track.id === trackId) {
       const effective = this.getEffectiveSettings(this.activeVoice.track);
@@ -1365,21 +1697,81 @@ class SoundEngine {
       const pos = this.getVoicePositionSec(this.activeVoice);
       const bounds = this.resolveLoopBounds(this.activeVoice.duration, effective);
       if (pos < bounds.startSec - 0.05 || pos > bounds.endSec + 0.05) {
-        this.seekTrack(bounds.startSec);
-        return;
+        this.seekTrackLocal(bounds.startSec, true, false);
       }
     }
     this.notify();
+
+    if (broadcast) {
+      const existingTimer = this.patchBroadcastTimers.get(trackId);
+      if (existingTimer !== undefined) window.clearTimeout(existingTimer);
+      const tid = window.setTimeout(() => {
+        this.patchBroadcastTimers.delete(trackId);
+        const latest = this.studioOverrides.get(trackId);
+        if (latest) {
+          this.emitDevStudioMsg({ type: 'patch', trackId, settings: latest });
+        }
+      }, 45);
+      this.patchBroadcastTimers.set(trackId, tid);
+    }
   }
 
-  resetTrackStudioSettings(trackId: string) {
+  private resetTrackStudioLocal(trackId: string, broadcast: boolean) {
     this.studioOverrides.delete(trackId);
-    this.saveStudioOverrides();
+    if (broadcast) this.saveStudioOverrides();
     if (this.activeVoice && this.activeVoice.track.id === trackId) {
       const effective = this.getEffectiveSettings(this.activeVoice.track);
       this.applyLiveSettingsToVoice(this.activeVoice, effective);
     }
     this.notify();
+    if (broadcast) {
+      this.emitDevStudioMsg({ type: 'reset', trackId });
+    }
+  }
+
+  setStudioPreviewStage(stageId: BgmStageId | null, withSlowTransition = true) {
+    if (!import.meta.env.DEV) return;
+    this.setStudioPreviewStageLocal(stageId, withSlowTransition, true);
+  }
+
+  testSlowReverbTransition(targetStageId?: BgmStageId) {
+    if (!import.meta.env.DEV) return;
+    this.unlock();
+    this.testSlowReverbTransitionLocal(targetStageId, true);
+  }
+
+  selectStudioTrack(trackId: string) {
+    if (!import.meta.env.DEV) return;
+    this.unlock();
+    this.selectStudioTrackLocal(trackId, true);
+  }
+
+  seekTrack(sec: number, quickFade = true) {
+    if (!import.meta.env.DEV) return;
+    this.unlock();
+    this.seekTrackLocal(sec, quickFade, true);
+  }
+
+  togglePlayPause() {
+    if (!import.meta.env.DEV) return;
+    this.unlock();
+    this.applyPauseStateLocal(!this.bgmPaused, undefined, true);
+  }
+
+  restartCurrentTrack() {
+    if (!import.meta.env.DEV) return;
+    this.unlock();
+    this.restartCurrentTrackLocal(true);
+  }
+
+  updateTrackStudioSettings(trackId: string, patch: BgmTrackSettings) {
+    if (!import.meta.env.DEV) return;
+    this.applyTrackPatchLocal(trackId, patch, true);
+  }
+
+  resetTrackStudioSettings(trackId: string) {
+    if (!import.meta.env.DEV) return;
+    this.resetTrackStudioLocal(trackId, true);
   }
 
   toggleMute(): boolean {

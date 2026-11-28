@@ -11,9 +11,14 @@
  *   ?bgm=off                          disable background music
  */
 
-const DEFAULT_TARGET = Date.parse('2026-12-16T11:00:00+08:00');
+import { getEffectiveTargetMs, syncedNowMs } from './lib/clockSync';
+
+export const TARGET_ISO = '2026-12-16T11:00:00+08:00';
+export const DEFAULT_TARGET_MS = Date.parse(TARGET_ISO);
+const DEFAULT_TARGET = DEFAULT_TARGET_MS;
 
 const params = new URLSearchParams(typeof window === 'undefined' ? '' : window.location.search);
+export const HAS_CUSTOM_TIME = Boolean(params.get('at') || params.get('remaining'));
 
 export function parseDuration(input: string): number | null {
   const value = input.trim().toLowerCase();
@@ -58,14 +63,14 @@ function resolveTarget(): number {
 
 export const TARGET_MS = resolveTarget();
 
-/** Current time on the countdown's own clock (accelerated in demo mode). */
+/** Current time on the countdown's own clock (uses calibrated server time when live). */
 export function nowVirtual(): number {
-  if (TIME_SCALE === 1) return Date.now();
+  if (TIME_SCALE === 1) return HAS_CUSTOM_TIME ? Date.now() : syncedNowMs();
   return startedAt + (Date.now() - startedAt) * TIME_SCALE;
 }
 
 export function remainingMs(): number {
-  return TARGET_MS - nowVirtual();
+  return getEffectiveTargetMs(TARGET_MS) - nowVirtual();
 }
 
 const fxParam = params.get('fx');
@@ -76,7 +81,8 @@ export const GLITCH_SCALE = glitchParam === 'off' ? 0 : glitchParam === 'low' ? 
 
 export const SKIP_INTRO = params.get('intro') === 'off';
 export const SKIP_BGM = params.get('bgm') === 'off';
-export const SHOW_STUDIO = params.get('studio') === '1' || params.get('studio') === 'true';
+const isDev = typeof import.meta !== 'undefined' && Boolean((import.meta as { env?: { DEV?: boolean } }).env?.DEV);
+export const SHOW_STUDIO = isDev && (params.get('studio') === '1' || params.get('studio') === 'true');
 export const IS_DEMO = demoSeconds > 0;
 
 /** Playlist playback mode when a folder contains 2+ songs (1 song always loops seamlessly). */
@@ -136,6 +142,8 @@ export const BGM = {
   volume: 0.42,
   /** SFX loudness alongside music (0.0 .. 1.0) to balance clock ticks, glitches & bass drops. */
   sfxVolume: 0.66,
+  /** Sync music position across all visitors using calibrated global clock (`true` = radio sync). */
+  syncToClock: true,
   /** Loop single-track stages or wrap playlists seamlessly. */
   loop: true,
   /** Playback mode for fallback tracks placed directly in `src/audio/` root. */
@@ -212,3 +220,15 @@ export const VERSION = '7.3';
 export const VERSION_LABEL = 'VERSION 7.3';
 export const RELEASE_LABEL = 'DEC 16 2026 · 11:00 (UTC+8)';
 export const TARGET_LABEL = 'DEC 16, 2026';
+
+/** Deployment URLs used for Open Graph social banner tags (`og:image` / `og:url`). */
+export const DEPLOY = {
+  /**
+   * Optional Vercel origin (e.g. 'https://genshin-countd.vercel.app').
+   * When set (or via GitHub repo variable `VERCEL_OG_ORIGIN`), GitHub Pages link previews
+   * will also render the real-time live countdown image from Vercel `/api/og`.
+   */
+  vercelOrigin: '',
+  /** Public GitHub Pages origin used for static fallback banner tags. */
+  githubPagesOrigin: 'https://catlas0784.github.io/GenshinCountD',
+};
