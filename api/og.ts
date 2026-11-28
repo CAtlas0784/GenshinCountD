@@ -1,5 +1,5 @@
-import { DEFAULT_TARGET_MS, parseDuration } from '../src/config';
-import { renderOgBannerPng } from './_render';
+import { DEFAULT_TARGET_MS, parseDuration } from '../src/config.js';
+import { renderOgBannerPng } from './_render.js';
 
 export default {
   async fetch(request: Request): Promise<Response> {

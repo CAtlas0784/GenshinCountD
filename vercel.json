@@ -1,7 +1,7 @@
 {
   "functions": {
     "api/og.ts": {
-      "includeFiles": "{node_modules/@resvg/resvg-wasm/index_bg.wasm,node_modules/@fontsource-variable/jetbrains-mono/files/jetbrains-mono-latin-wght-normal.woff2}"
+      "includeFiles": "node_modules/@resvg/resvg-wasm/*.wasm"
     }
   }
 }

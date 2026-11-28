@@ -8,8 +8,8 @@ import {
   SEGMENT_GROOVE,
   SEGMENT_POLYGONS,
   litSegments,
-} from '../components/stage/segmentFont';
-import { dissolveLevel, formatTimer } from './time';
+} from '../components/stage/segmentFont.js';
+import { dissolveLevel, formatTimer } from './time.js';
 
 const W = 1200;
 const H = 630;

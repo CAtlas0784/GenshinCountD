@@ -11,7 +11,7 @@
  *   ?bgm=off                          disable background music
  */
 
-import { getEffectiveTargetMs, syncedNowMs } from './lib/clockSync';
+import { getEffectiveTargetMs, syncedNowMs } from './lib/clockSync.js';
 
 export const TARGET_ISO = '2026-12-16T11:00:00+08:00';
 export const DEFAULT_TARGET_MS = Date.parse(TARGET_ISO);
@@ -224,11 +224,9 @@ export const TARGET_LABEL = 'DEC 16, 2026';
 /** Deployment URLs used for Open Graph social banner tags (`og:image` / `og:url`). */
 export const DEPLOY = {
   /**
-   * Optional Vercel origin (e.g. 'https://genshin-countd.vercel.app').
-   * When set (or via GitHub repo variable `VERCEL_OG_ORIGIN`), GitHub Pages link previews
-   * will also render the real-time live countdown image from Vercel `/api/og`.
+   * Live Vercel origin so GitHub Pages link previews & clock sync also fetch `/api/og` and `/api/time`.
    */
-  vercelOrigin: '',
+  vercelOrigin: 'https://genshincountday.vercel.app',
   /** Public GitHub Pages origin used for static fallback banner tags. */
   githubPagesOrigin: 'https://catlas0784.github.io/GenshinCountD',
 };
