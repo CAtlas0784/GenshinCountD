@@ -177,13 +177,14 @@ export const BGM_STAGES: BgmStageRule[] = [
  * preview EQ/Reverb/Speed, and click "Copy Config" to paste values right here!
  */
 export const BGM_TRACKS: Record<string, BgmTrackSettings> = {
-  "stage-1d/Phase Shift.flac": { endSec: 98.55, loopStartSec: 6.79, loopEndSec: 94.2, fadeOutSec: 1.65, reverb: 0.25, lowpassHz: 1500 },
+  "stage-1d/Phase Shift.flac": { startSec: 1.11, endSec: 102.5, loopStartSec: 14.49, loopEndSec: 93, fadeOutSec: 1.65, reverb: 0.25, lowpassHz: 1500 },
   "stage-7d/Buffer Zone.flac": { startSec: 34.4, endSec: 82.85, loopStartSec: 34.4, fadeOutSec: 1.35, playbackRate: 0.86, reverb: 0.42, highpassHz: 40, lowpassHz: 11000 },
-  "stage-7d/Passing the Torch.flac": { endSec: 121.95, volume: 0.84, playbackRate: 0.8, reverb: 1, lowpassHz: 5000 },
+  "stage-7d/Passing the Torch.flac": { endSec: 121.95, playbackRate: 0.8, reverb: 1, lowpassHz: 5000 },
   "stage-14d/1.Mythical Axiom.flac": { endSec: 187.09, reverb: 0.25, highpassHz: 60, lowpassHz: 1200 },
   "stage-14d/2.Buffer Zone.flac": { startSec: 28.1, endSec: 82.95, loopStartSec: 35.7, loopEndSec: 82.5, fadeInSec: 3.85, fadeOutSec: 1.65, playbackRate: 0.85, reverb: 0.3 },
+  "stage-final/1.619632319.wav": { startSec: 2.5, endSec: 263.85, loopStartSec: 2.1, volume: 2, reverb: 1, lowpassHz: 5000 },
   "stage-final/1.903431135_2.wav": { startSec: 2, endSec: 261.55, loopStartSec: 2, volume: 2, reverb: 0.42, lowpassHz: 2000 },
-  "stage-final/2.34803959_2.wav": { endSec: 232.08, reverb: 1, highpassHz: 60, lowpassHz: 1200 },
+  "stage-final/2.34803959_2.wav": { endSec: 232.08, reverb: 1, lowpassHz: 1500 },
   "stage-zero/1.Virus.flac": { loopStartSec: 18.31, loopEndSec: 101.44, fadeInSec: 2.25, fadeOutSec: 2.05, playbackRate: 0.8, reverb: 1, highpassHz: 40, lowpassHz: 11000 },
 };
 
