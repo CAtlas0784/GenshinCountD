@@ -1,4 +1,5 @@
 import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
+import { Analytics } from '@vercel/analytics/react';
 import { BGM, BGM_STAGES, BGM_TRANSITION, SHOW_STUDIO, SKIP_INTRO } from './config';
 import { hasAnyBgmTrack, resolveBgmStageId } from './lib/bgm';
 import { getDevTargetOverrideMs, subscribeClockSync } from './lib/clockSync';
@@ -293,6 +294,7 @@ export function App() {
       >
         {soundLabel}
       </button>
+      <Analytics />
     </main>
   );
 }
