@@ -355,13 +355,6 @@ export function buildOgBannerSvg(opts: {
       <rect width="1.5" height="4" fill="#06070d" fill-opacity="0.82" />
     </pattern>
 
-    <filter id="haloBlur" x="-30%" y="-40%" width="160%" height="180%">
-      <feGaussianBlur stdDeviation="12" />
-    </filter>
-    <filter id="tightGlow" x="-20%" y="-25%" width="140%" height="150%">
-      <feGaussianBlur stdDeviation="4" />
-    </filter>
-
     <radialGradient id="vignette" cx="50%" cy="50%" r="68%">
       <stop offset="44%" stop-color="#000000" stop-opacity="0" />
       <stop offset="82%" stop-color="#000000" stop-opacity="0.45" />
@@ -416,12 +409,17 @@ export function buildOgBannerSvg(opts: {
     ${ghostNodes.join('\n    ')}
   </g>
 
-  <!-- Outer & Inner Neon Glow + Bevel Segments -->
-  <g fill="${redMode ? 'rgba(255,44,32,0.7)' : 'rgba(196,226,255,0.58)'}" filter="url(#haloBlur)" opacity="0.55">
-    ${haloNodes.join('\n    ')}
-  </g>
-  <g fill="url(#segGrad)" filter="url(#tightGlow)" opacity="0.72">
-    ${faceNodes.join('\n    ')}
+  <!-- Outer & Inner Neon Glow (fast multi-stroke vector halo for <200ms serverless render) + Bevel Segments -->
+  <g fill="none" stroke="${redMode ? '#ff2c20' : '#a8d4ff'}" stroke-linejoin="round" stroke-linecap="round">
+    <g stroke-width="26" stroke-opacity="0.11">
+      ${haloNodes.join('\n    ')}
+    </g>
+    <g stroke-width="13" stroke-opacity="0.22">
+      ${haloNodes.join('\n    ')}
+    </g>
+    <g stroke-width="5" stroke-opacity="0.38">
+      ${haloNodes.join('\n    ')}
+    </g>
   </g>
   <g fill="url(#segGrad)">
     ${faceNodes.join('\n    ')}

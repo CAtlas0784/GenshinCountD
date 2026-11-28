@@ -19,16 +19,19 @@ export default {
 
       const remainingMs = Math.max(0, targetMs - Date.now());
       const png = await renderOgBannerPng(remainingMs);
-      const body = new Uint8Array(png).buffer;
+      const headers = {
+        'Content-Type': 'image/png',
+        'Content-Length': String(png.byteLength),
+        'Cache-Control': 'public, max-age=30, s-maxage=60, stale-while-revalidate=600',
+        'Access-Control-Allow-Origin': '*',
+      };
 
-      return new Response(body, {
-        status: 200,
-        headers: {
-          'Content-Type': 'image/png',
-          'Cache-Control': 'public, max-age=0, s-maxage=30, stale-while-revalidate=30',
-          'Access-Control-Allow-Origin': '*',
-        },
-      });
+      if (request.method === 'HEAD') {
+        return new Response(null, { status: 200, headers });
+      }
+
+      const body = new Uint8Array(png).buffer;
+      return new Response(body, { status: 200, headers });
     } catch (err) {
       return new Response(
         `OG banner generation error: ${err instanceof Error ? err.message : 'unknown'}`,

@@ -52,15 +52,15 @@ function resolveOgMetaUrls(basePath: string): { ogUrl: string; ogImage: string }
 
   if (vercelHost) {
     const origin = `https://${vercelHost.replace(/^https?:\/\//, '').replace(/\/+$/, '')}`;
-    return { ogUrl: `${origin}/`, ogImage: `${origin}/api/og` };
+    return { ogUrl: `${origin}/`, ogImage: `${origin}/api/og?live=1` };
   }
 
   if (explicitVercel) {
-    return { ogUrl: `${explicitVercel}/`, ogImage: `${explicitVercel}/api/og` };
+    return { ogUrl: `${explicitVercel}/`, ogImage: `${explicitVercel}/api/og?live=1` };
   }
 
   const cleanBase = basePath.endsWith('/') ? basePath : `${basePath}/`;
-  return { ogUrl: cleanBase, ogImage: `${cleanBase}api/og` };
+  return { ogUrl: cleanBase, ogImage: `${cleanBase}api/og?live=1` };
 }
 
 function ogMetaAndDevRoutePlugin(basePath: string): Plugin {
@@ -119,6 +119,10 @@ function ogMetaAndDevRoutePlugin(basePath: string): Plugin {
         )
         .replace(
           /(<meta\s+property="og:image"\s+content=")[^"]*(")/i,
+          `$1${ogImage}$2`,
+        )
+        .replace(
+          /(<meta\s+property="og:image:secure_url"\s+content=")[^"]*(")/i,
           `$1${ogImage}$2`,
         )
         .replace(
