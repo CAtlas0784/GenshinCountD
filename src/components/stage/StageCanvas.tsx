@@ -178,6 +178,17 @@ export function StageCanvas({
     let nextDaySfxAt = 0;
     let nextHourSfxAt = 0;
     let nextSliceSfxAt = 0;
+    /** Parent of the stage layers; receives --px / --py for the CSS depth layers. */
+    const stageEl = canvas.closest('.stage')?.parentElement ?? null;
+    let pointerX = 0;
+    let pointerY = 0;
+    let camX = 0;
+    let camY = 0;
+    const onPointer = (e: PointerEvent) => {
+      pointerX = (e.clientX / Math.max(1, window.innerWidth)) * 2 - 1;
+      pointerY = (e.clientY / Math.max(1, window.innerHeight)) * 2 - 1;
+    };
+    window.addEventListener('pointermove', onPointer, { passive: true });
 
     const sweepIntervalMs = (tension: number, zero: boolean) => {
       if (SWEEP.intervalSec <= 0) return Number.POSITIVE_INFINITY;
@@ -338,7 +349,6 @@ export function StageCanvas({
       target.shadowBlur = dh * (redMode ? 0.58 : 0.44) * dpr;
       target.fillStyle = halo;
       for (const seg of lit) fillPolygon(target, SEGMENT_POLYGONS[seg]);
-
       const edgeGrad = target.createLinearGradient(0, 0, 0, GLYPH_H);
       if (inverted) {
         edgeGrad.addColorStop(0, '#141821');
@@ -476,58 +486,11 @@ export function StageCanvas({
       });
     };
 
-    const drawTopVerticalBleed = (
-      now: number,
-      dissolve: number,
-      redMode: boolean,
-      alphaScale = 1,
-    ) => {
-      if (dissolve <= 0.015 || topEdgeCache.length === 0) return;
-      const ink = redMode ? '255,108,92' : '226,240,255';
-      const hot = redMode ? '255,212,186' : '255,255,255';
-      const maxH = layout.dh * (redMode ? 1.02 : 0.24 + dissolve * 0.68);
-
-      ctx.save();
-      ctx.globalCompositeOperation = 'lighter';
-      for (let sIdx = 0; sIdx < topEdgeCache.length; sIdx++) {
-        const slot = layout.slots[sIdx];
-        const anchors = topEdgeCache[sIdx];
-        if (!slot || !anchors || anchors.length === 0) continue;
-
-        const linesPerSlot = Math.round(redMode ? 58 : 16 + dissolve * 36);
-        for (let k = 0; k < linesPerSlot; k++) {
-          const pt = anchors[k % anchors.length];
-          const jitter = (hash(k * 7.13 + sIdx * 19.7) - 0.5) * (redMode ? 7.5 : 5.5);
-          const x = slot.x + pt.relX + jitter;
-          const y0 = layout.originY + pt.relY + 3;
-          const flicker = 0.58 + 0.42 * Math.sin(now * (redMode ? 0.015 : 0.008) + k * 2.1 + sIdx);
-          const len =
-            maxH *
-            pt.strength *
-            (0.28 + 0.72 * hash(k * 13.7 + Math.floor(now * (redMode ? 0.02 : 0.012)))) *
-            flicker;
-          if (len < 2) continue;
-
-          const grad = ctx.createLinearGradient(0, y0, 0, y0 - len);
-          const a =
-            ((redMode ? 0.36 : 0.08) + dissolve * (redMode ? 0.32 : 0.14)) *
-            pt.strength *
-            flicker *
-            alphaScale;
-          grad.addColorStop(0, `rgba(${hot},${(a * 0.92).toFixed(3)})`);
-          grad.addColorStop(0.38, `rgba(${ink},${(a * 0.7).toFixed(3)})`);
-          grad.addColorStop(1, `rgba(${ink},0)`);
-          ctx.fillStyle = grad;
-          ctx.fillRect(x, y0 - len, redMode && k % 4 === 0 ? 1.45 : k % 5 === 0 ? 1.25 : 1, len);
-        }
-      }
-      ctx.restore();
-    };
-
     const updateAndDrawStrands = (dt: number, dissolve: number, redMode: boolean, puff: boolean) => {
       if (reducedRef.current) return;
 
-      const rate = redMode ? 440 : 26 + dissolve * 110;
+      // lines that leave the digits and float high up
+      const rate = redMode ? 220 : 26 + dissolve * 110;
       spawnAcc += rate * dt;
       if (puff) spawnAcc += redMode ? 22 : Math.round(7 + dissolve * 12);
       while (spawnAcc >= 1 && strands.length < (redMode ? 1150 : 950)) {
@@ -591,6 +554,34 @@ export function StageCanvas({
     };
 
     /* -------------------------------------------------------- ruler & pillars */
+
+    /**
+     * 2.5D backdrop: a starfield with real depth (x/z projection).
+     * The vanishing point shifts with the camera.
+     */
+    const drawDepth = (now: number, redMode: boolean) => {
+      const ink = redMode ? '255,96,82' : '170,196,255';
+      const vx = w / 2 - camX * w * 0.045;
+      const vy = h * 0.56 - camY * h * 0.035;
+      const t = reducedRef.current ? 0 : now * 0.001;
+
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+
+      // stars flying out of the distance
+      const focal = Math.max(w, h) * 0.5;
+      for (let i = 0; i < 70; i++) {
+        const z = 1 - ((hash(i * 3.17) + t * (0.035 + 0.03 * hash(i * 9.3))) % 1);
+        const depth = 0.12 + z * 0.88;
+        const x = vx + ((hash(i * 12.9) - 0.5) * focal * 0.9) / depth;
+        const y = vy - h * 0.06 + ((hash(i * 78.2) - 0.5) * focal * 0.65) / depth;
+        if (x < 0 || x > w || y < 0 || y > h) continue;
+        const size = 0.5 + (1 - z) * 2;
+        ctx.fillStyle = `rgba(${ink},${((1 - z) * 0.7 * Math.min(1, z * 8)).toFixed(3)})`;
+        ctx.fillRect(x, y, size, size);
+      }
+      ctx.restore();
+    };
 
     const drawRuler = (now: number, redMode: boolean) => {
       const { cx, cy, rulerW, totalW, dh } = layout;
@@ -967,7 +958,7 @@ export function StageCanvas({
       const top = originY * dpr;
       const digitH = dh * dpr;
       const maxLen = digitH * (0.55 + dissolve * 0.95);
-      const band = digitH * (0.3 + dissolve * 0.24);
+      const band = digitH * (0.12 + dissolve * 0.1);
       // how deep the melt line cuts into the digit (it is the digit's own pixels that melt)
       const meltMax = digitH * (0.1 + dissolve * 0.1);
       const fiberSrcH = Math.max(2, Math.round(digitH * 0.12));
@@ -1015,10 +1006,13 @@ export function StageCanvas({
           smearCtx.drawImage(brightCanvas, x, srcY, 1, srcH, x, frayTop, 1, melt - frayTop);
 
           // (b) fibre: the topmost lit rows keep streaming up from the end of the fray
-          let len = band * (0.2 + 0.8 * Math.pow(jitter, 0.7)) * (0.6 + 0.7 * base);
-          if (base > 0.9) len += maxLen * (0.5 + 0.5 * jitter);
-          smearCtx.globalAlpha = 0.6 + 0.4 * hash(c * 5.3 + fast * 0.29);
-          smearCtx.drawImage(brightCanvas, x, colTop, 1, fiberSrcH, x, frayTop - len, 1, len);
+          // only about one column in three trails a fibre, so the pieces stay readable
+          if (base > 0.66) {
+            let len = band * (0.2 + 0.8 * jitter);
+            if (base > 0.9) len += maxLen * (0.5 + 0.5 * jitter);
+            smearCtx.globalAlpha = 0.35 + 0.35 * hash(c * 5.3 + fast * 0.29);
+            smearCtx.drawImage(brightCanvas, x, colTop, 1, fiberSrcH, x, frayTop - len, 1, len);
+          }
 
           // 2) ...and removed from the digit itself (it has become the streak)
           if (glyphCtx) {
@@ -1027,32 +1021,66 @@ export function StageCanvas({
           }
         }
       }
+      // Pieces that break off: each one is born inside the melting top of a real column,
+      // leaves a hole there, then drifts up while shrinking. Stateless: age comes from `now`.
+      const t = now * 0.001;
+      const unit = Math.max(1.5, digitH * 0.034);
+      const rise = digitH * (0.55 + dissolve * 0.55);
+      const perSlot = Math.round(34 + dissolve * 40);
+      const ink = redMode ? '255,150,132' : '244,248,255';
+
+      for (let sIdx = 0; sIdx < slots.length; sIdx++) {
+        const slot = slots[sIdx];
+        if (slot.isColon || text[sIdx] === ':') continue;
+        const prof = columnTops(text[sIdx]);
+        if (!prof) continue;
+        const x0 = Math.floor(slot.x * dpr);
+        for (let i = 0; i < perSlot; i++) {
+          const seed = sIdx * 101.7 + i * 7.31;
+          const clock = t * (0.35 + 0.4 * hash(seed + 1.1)) + hash(seed + 2.2);
+          const age = clock % 1;
+          const life = Math.floor(clock);
+          // pick a lit column for this life; try a few times for narrow digits like 1
+          let c = -1;
+          for (let k = 0; k < 6 && c < 0; k++) {
+            const probe = Math.floor(hash(seed + life * 3.7 + k * 11.9) * prof.tops.length);
+            const top0 = prof.tops[probe] ?? -1;
+            if (top0 >= 0 && top0 <= digitH * 0.3) c = probe;
+          }
+          if (c < 0) continue;
+          const bx = x0 + c;
+          const by = top + prof.tops[c] + meltMax * 1.6 * hash(seed + life * 5.1);
+          const size = unit * (0.6 + hash(seed + life) * 1.1);
+
+          if (glyphCtx && age < 0.3) {
+            glyphCtx.globalAlpha = 1;
+            glyphCtx.fillRect(bx - size / 2, by - size / 2, size, size);
+          }
+
+          const lift = rise * Math.pow(age, 1.35);
+          const sway = Math.sin(age * 5 + seed) * unit * 1.2 * age;
+          const sz = size * (1 - age * 0.65);
+          smearCtx.globalAlpha = 1;
+          smearCtx.fillStyle = `rgba(${ink},${Math.pow(1 - age, 1.1).toFixed(3)})`;
+          smearCtx.fillRect(bx - sz / 2 + sway, by - lift - sz / 2, sz, sz * (1 + age * 1.4));
+        }
+      }
       if (glyphCtx) glyphCtx.restore();
 
       // Fade only ABOVE the digit's top edge: inside the digit the streak stays fully opaque,
       // so there is no seam between the remaining number and its melting part.
       smearCtx.globalAlpha = 1;
       smearCtx.globalCompositeOperation = 'destination-in';
-      const fade = smearCtx.createLinearGradient(0, top, 0, top - maxLen - band);
+      const fade = smearCtx.createLinearGradient(0, top, 0, top - digitH * 1.5);
       fade.addColorStop(0, 'rgba(0,0,0,1)');
-      fade.addColorStop(0.16, 'rgba(0,0,0,0.85)');
-      fade.addColorStop(0.32, 'rgba(0,0,0,0.4)');
-      fade.addColorStop(0.6, 'rgba(0,0,0,0.14)');
+      fade.addColorStop(0.3, 'rgba(0,0,0,0.8)');
+      fade.addColorStop(0.65, 'rgba(0,0,0,0.45)');
       fade.addColorStop(1, 'rgba(0,0,0,0)');
       smearCtx.fillStyle = fade;
       // NB: destination-in also clears pixels OUTSIDE the filled rect, so fill the whole canvas;
       // below `top` the gradient clamps to its first stop (alpha 1) and keeps the fray intact.
       smearCtx.fillRect(0, 0, sw, sh);
 
-      // Hairline horizontal breaks so streaks look fragmented rather than like solid bars.
-      smearCtx.globalCompositeOperation = 'destination-out';
-      smearCtx.fillStyle = '#000';
-      const breaks = Math.round(40 + dissolve * 60);
-      for (let b = 0; b < breaks; b++) {
-        const by = top - band * 0.6 - hash(b * 9.1 + fast * 0.41) * maxLen;
-        const bx = hash(b * 4.7 + fast * 0.13) * sw;
-        smearCtx.fillRect(bx, by, 6 * dpr + hash(b * 2.3) * 30 * dpr, Math.max(1, dpr));
-      }
       smearCtx.globalCompositeOperation = 'source-over';
       return true;
     };
@@ -1397,6 +1425,14 @@ export function StageCanvas({
       const dt = Math.min(0.05, (now - last) / 1000);
       last = now;
 
+      // camera: follows the pointer, with a slow idle sway so depth is visible without a mouse
+      const swayX = reducedRef.current ? 0 : Math.sin(now * 0.00023) * 0.45 + pointerX * 0.75;
+      const swayY = reducedRef.current ? 0 : Math.cos(now * 0.00019) * 0.3 + pointerY * 0.6;
+      camX += (swayX - camX) * Math.min(1, dt * 2.5);
+      camY += (swayY - camY) * Math.min(1, dt * 2.5);
+      stageEl?.style.setProperty('--px', camX.toFixed(3));
+      stageEl?.style.setProperty('--py', camY.toFixed(3));
+
       const remaining = remainingMs();
       const zero = remaining <= 0;
       const rawDissolve = reducedRef.current
@@ -1472,12 +1508,10 @@ export function StageCanvas({
           drawPrismaticBurst(ctx, w, h, ce / 1.45);
         } else if (ce < 2.1) {
           drawRuler(now, false);
-          drawTopVerticalBleed(now, 0.96, false);
           drawTimer('00:00:00:00', dt, 0.96, false);
           drawBarcodeTearReveal(ctx, w, h, (ce - 1.45) / 0.65, 71);
         } else if (ce < 2.95) {
           drawRuler(now, false);
-          drawTopVerticalBleed(now, 0.96, false);
           drawTimer('00:00:00:00', dt, 0.96, false);
           updateAndDrawStrands(dt, 0.96, false, tick);
         } else if (ce < 4.0) {
@@ -1517,7 +1551,6 @@ export function StageCanvas({
           }
           // Brief static red flash + 88:88:88:88 flicker before locking onto 00:00:00:00
           drawRuler(now, true);
-          drawTopVerticalBleed(now, 1, true);
           drawTimer(ce < 4.3 ? '88:88:88:88' : '00:00:00:00', dt, 1, true, false, true);
           if (ce < 4.16) drawWhiteTearFlash(ctx, w, h, 1 - (ce - 4.0) / 0.16, 121, true);
         } else {
@@ -1542,11 +1575,11 @@ export function StageCanvas({
       ctx.save();
       if (shakeX !== 0 || shakeY !== 0) ctx.translate(shakeX, shakeY);
 
+      drawDepth(now, zero);
       drawPillarsAndSpectrum(dt, now, tension, zero);
       drawRuler(now, zero);
 
       const displayText = zero ? '00:00:00:00' : formatTimer(remaining);
-      drawTopVerticalBleed(now, dissolve, zero);
       drawTimer(displayText, dt, dissolve, zero);
       updateAndDrawStrands(dt, dissolve, zero, tick);
 
@@ -1682,6 +1715,7 @@ export function StageCanvas({
       document.removeEventListener('fullscreenchange', onResize);
       document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('keydown', onKey);
+      window.removeEventListener('pointermove', onPointer);
     };
   }, []);
 

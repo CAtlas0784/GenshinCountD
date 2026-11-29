@@ -300,6 +300,29 @@ body {
   opacity: 0.92;
 }
 
+/* ----------------------------------------------------------- 2.5D parallax */
+
+/* --px, --py are written every frame by StageCanvas.
+   Far layers move a little, near layers move more: that difference reads as depth. */
+.emblem-stage {
+  translate: calc(var(--px, 0) * -22px) calc(var(--py, 0) * -16px);
+}
+
+/* tilt the relic with the camera so the flat art reads as a 3D object */
+.emblem-cube-wrap {
+  transform: perspective(700px) rotateY(calc(var(--px, 0) * 16deg)) rotateX(calc(var(--py, 0) * -12deg));
+}
+
+.atmosphere-stars,
+.atmosphere-bottom-stars {
+  translate: calc(var(--px, 0) * -9px) calc(var(--py, 0) * -6px);
+}
+
+.atmosphere-bloom,
+.atmosphere-aurora {
+  translate: calc(var(--px, 0) * -34px) calc(var(--py, 0) * -18px);
+}
+
 /* ------------------------------------------------------------ stage labels */
 
 .stage-version {
