@@ -144,6 +144,12 @@ export function StageCanvas({
     const snapCtx = snapshot.getContext('2d');
     const glyphCanvas = document.createElement('canvas');
     const glyphCtx = glyphCanvas.getContext('2d');
+    const smearCanvas = document.createElement('canvas');
+    const smearCtx = smearCanvas.getContext('2d');
+    // Bright-only copy of the lit digits (no dark groove / halo) used as the smear source,
+    // so stretched columns never drag dark pixels upward.
+    const brightCanvas = document.createElement('canvas');
+    const brightCtx = brightCanvas.getContext('2d');
     const dotPatternSrc = buildDotMatrixPattern();
     const halftoneMask = buildHalftoneMask(256);
 
@@ -258,6 +264,10 @@ export function StageCanvas({
       snapshot.height = canvas.height;
       glyphCanvas.width = canvas.width;
       glyphCanvas.height = canvas.height;
+      smearCanvas.width = canvas.width;
+      smearCanvas.height = canvas.height;
+      brightCanvas.width = canvas.width;
+      brightCanvas.height = canvas.height;
 
       const activeText = prevText || '00:00:00:00';
       layout = computeLayout(w, h, activeText);
@@ -499,7 +509,11 @@ export function StageCanvas({
           if (len < 2) continue;
 
           const grad = ctx.createLinearGradient(0, y0, 0, y0 - len);
-          const a = ((redMode ? 0.36 : 0.16) + dissolve * 0.32) * pt.strength * flicker * alphaScale;
+          const a =
+            ((redMode ? 0.36 : 0.08) + dissolve * (redMode ? 0.32 : 0.14)) *
+            pt.strength *
+            flicker *
+            alphaScale;
           grad.addColorStop(0, `rgba(${hot},${(a * 0.92).toFixed(3)})`);
           grad.addColorStop(0.38, `rgba(${ink},${(a * 0.7).toFixed(3)})`);
           grad.addColorStop(1, `rgba(${ink},0)`);
@@ -513,7 +527,7 @@ export function StageCanvas({
     const updateAndDrawStrands = (dt: number, dissolve: number, redMode: boolean, puff: boolean) => {
       if (reducedRef.current) return;
 
-      const rate = redMode ? 440 : 52 + dissolve * 270;
+      const rate = redMode ? 440 : 26 + dissolve * 110;
       spawnAcc += rate * dt;
       if (puff) spawnAcc += redMode ? 22 : Math.round(7 + dissolve * 12);
       while (spawnAcc >= 1 && strands.length < (redMode ? 1150 : 950)) {
@@ -543,7 +557,11 @@ export function StageCanvas({
         }
         const t = st.life / st.max;
         const a = st.alpha * Math.pow(t, 0.72);
-        if (st.shard) {
+        if (st.shard && !redMode) {
+          // Fine dust mote (the pixel smear already carries the digit's mass upward)
+          ctx.fillStyle = `rgba(${hot},${clamp(a * 0.8, 0, 1).toFixed(3)})`;
+          ctx.fillRect(st.x, st.y, 1.2, 1.2);
+        } else if (st.shard) {
           // Detached glowing LED digit piece drifting upward into a fading vertical sliver
           const headH = Math.min(4.2, Math.max(1.8, st.len * 0.42));
           ctx.fillStyle = `rgba(${hot},${clamp(a, 0, 1).toFixed(3)})`;
@@ -863,6 +881,182 @@ export function StageCanvas({
       target.restore();
     };
 
+    /**
+     * Pixel-smear dissolve: every thin column of a digit's top edge is sampled from the real
+     * glyph pixels and stretched upward, so the number itself melts into vertical streaks
+     * (dense ragged band right above the digit, sparse long hairlines further up).
+     * Works in device pixels on `smearCanvas`; must run BEFORE `erodeTimerTopEdge`.
+     */
+    const paintBrightSource = (text: string, redMode: boolean) => {
+      if (!brightCtx) return false;
+      const { originY, dh, slots } = layout;
+      const s = dh / GLYPH_H;
+      brightCtx.setTransform(1, 0, 0, 1, 0, 0);
+      brightCtx.clearRect(0, 0, brightCanvas.width, brightCanvas.height);
+      for (let i = 0; i < text.length; i++) {
+        const slot = slots[i];
+        if (!slot || slot.isColon || text[i] === ':') continue;
+        brightCtx.setTransform(dpr * s, 0, 0, dpr * s, slot.x * dpr, originY * dpr);
+        const grad = brightCtx.createLinearGradient(0, 0, 0, GLYPH_H);
+        grad.addColorStop(0, redMode ? '#ffb2a2' : '#ffffff');
+        grad.addColorStop(1, redMode ? '#ff4a36' : '#e4eefc');
+        brightCtx.fillStyle = grad;
+        for (const seg of litSegments(text[i])) fillPolygon(brightCtx, SEGMENT_POLYGONS[seg]);
+      }
+      brightCtx.setTransform(1, 0, 0, 1, 0, 0);
+      return true;
+    };
+
+    /**
+     * For each device-pixel column of a digit, the row (relative to the digit top) where its
+     * first lit pixel starts, or -1 if the column has no lit pixel. Rasterised once per glyph
+     * and size, so the dissolve can start exactly where each column of the real digit begins.
+     */
+    const columnTopCache = new Map<string, { tops: Int16Array; runs: Int16Array }>();
+    let columnTopKey = '';
+    const columnTops = (ch: string): { tops: Int16Array; runs: Int16Array } | null => {
+      const { dh, slots } = layout;
+      const slot = slots.find((sl) => !sl.isColon);
+      if (!slot) return null;
+      const cw = Math.ceil(slot.w * dpr) + 2;
+      const chH = Math.ceil(dh * dpr) + 2;
+      const key = `${cw}x${chH}`;
+      if (key !== columnTopKey) {
+        columnTopCache.clear();
+        columnTopKey = key;
+      }
+      const hit = columnTopCache.get(ch);
+      if (hit) return hit;
+      const cv = document.createElement('canvas');
+      cv.width = cw;
+      cv.height = chH;
+      const g = cv.getContext('2d', { willReadFrequently: true });
+      if (!g) return null;
+      const s = (dh / GLYPH_H) * dpr;
+      g.setTransform(s, 0, 0, s, 0, 0);
+      g.fillStyle = '#fff';
+      for (const seg of litSegments(ch)) fillPolygon(g, SEGMENT_POLYGONS[seg]);
+      const data = g.getImageData(0, 0, cw, chH).data;
+      const tops = new Int16Array(cw).fill(-1);
+      // length of the first lit run (e.g. the thickness of a top bar, or a whole vertical bar)
+      const runs = new Int16Array(cw);
+      for (let x = 0; x < cw; x++) {
+        let y = 0;
+        while (y < chH && data[(y * cw + x) * 4 + 3] <= 140) y++;
+        if (y >= chH) continue;
+        tops[x] = y;
+        let e = y;
+        while (e < chH && data[(e * cw + x) * 4 + 3] > 140) e++;
+        runs[x] = e - y;
+      }
+      const entry = { tops, runs };
+      columnTopCache.set(ch, entry);
+      return entry;
+    };
+
+    const smearGlyphUpward = (now: number, dissolve: number, text: string, redMode: boolean) => {
+      if (!smearCtx || !paintBrightSource(text, redMode)) return false;
+      const { originY, dh, slots } = layout;
+      const sw = smearCanvas.width;
+      const sh = smearCanvas.height;
+      smearCtx.setTransform(1, 0, 0, 1, 0, 0);
+      smearCtx.globalCompositeOperation = 'source-over';
+      smearCtx.globalAlpha = 1;
+      smearCtx.clearRect(0, 0, sw, sh);
+
+      const top = originY * dpr;
+      const digitH = dh * dpr;
+      const maxLen = digitH * (0.55 + dissolve * 0.95);
+      const band = digitH * (0.3 + dissolve * 0.24);
+      // how deep the melt line cuts into the digit (it is the digit's own pixels that melt)
+      const meltMax = digitH * (0.1 + dissolve * 0.1);
+      const fiberSrcH = Math.max(2, Math.round(digitH * 0.12));
+      const slow = Math.floor(now / 140);
+      const fast = Math.floor(now / 55);
+
+      if (glyphCtx) {
+        glyphCtx.save();
+        glyphCtx.setTransform(1, 0, 0, 1, 0, 0);
+        glyphCtx.fillStyle = '#000';
+      }
+
+      for (let sIdx = 0; sIdx < slots.length; sIdx++) {
+        const slot = slots[sIdx];
+        if (slot.isColon || text[sIdx] === ':') continue;
+        const prof = columnTops(text[sIdx]);
+        if (!prof) continue;
+        const { tops, runs } = prof;
+        const x0 = Math.floor(slot.x * dpr);
+        const x1 = Math.ceil((slot.x + slot.w) * dpr);
+        for (let x = x0, c = 0; x < x1; x++, c++) {
+          const ct = tops[c] ?? -1;
+          // only columns whose lit pixels reach the upper part of the digit melt
+          if (ct < 0 || ct > digitH * 0.3) continue;
+          const colTop = top + ct;
+          const base = hash(c * 12.97 + sIdx * 77.13);
+          const jitter = hash(c * 3.71 + sIdx * 19.3 + fast * 0.618);
+          // ragged melt line: neighbouring columns share a slow wave + per-column grain
+          const wave = 0.5 + 0.5 * Math.sin(c * 0.21 + sIdx * 2.7 + now * 0.0011);
+          const grain = hash(c * 7.77 + sIdx * 3.1 + slow * 0.211);
+          let depth = meltMax * (0.25 + 0.45 * wave + 0.3 * grain);
+          // a thin top bar melts through its whole thickness, so no groove/edge is left as a seam
+          const run = runs[c];
+          if (run <= meltMax * 1.4) depth = run + 1;
+          const melt = colTop + depth;
+          const srcY = colTop;
+          const srcH = melt - srcY;
+          if (srcH < 1) continue;
+
+          // (a) fray: the column above the melt line is lifted/stretched only a little,
+          //     bottom welded to the melt line -> the segment stays in place but tears upward
+          const fray = srcH * (0.25 + 0.75 * jitter) * (0.6 + 0.5 * dissolve);
+          const frayTop = srcY - fray;
+          smearCtx.globalAlpha = 1;
+          smearCtx.drawImage(brightCanvas, x, srcY, 1, srcH, x, frayTop, 1, melt - frayTop);
+
+          // (b) fibre: the topmost lit rows keep streaming up from the end of the fray
+          let len = band * (0.2 + 0.8 * Math.pow(jitter, 0.7)) * (0.6 + 0.7 * base);
+          if (base > 0.9) len += maxLen * (0.5 + 0.5 * jitter);
+          smearCtx.globalAlpha = 0.6 + 0.4 * hash(c * 5.3 + fast * 0.29);
+          smearCtx.drawImage(brightCanvas, x, colTop, 1, fiberSrcH, x, frayTop - len, 1, len);
+
+          // 2) ...and removed from the digit itself (it has become the streak)
+          if (glyphCtx) {
+            glyphCtx.globalCompositeOperation = 'destination-out';
+            glyphCtx.fillRect(x, srcY - 1, 1, srcH + 1);
+          }
+        }
+      }
+      if (glyphCtx) glyphCtx.restore();
+
+      // Fade only ABOVE the digit's top edge: inside the digit the streak stays fully opaque,
+      // so there is no seam between the remaining number and its melting part.
+      smearCtx.globalAlpha = 1;
+      smearCtx.globalCompositeOperation = 'destination-in';
+      const fade = smearCtx.createLinearGradient(0, top, 0, top - maxLen - band);
+      fade.addColorStop(0, 'rgba(0,0,0,1)');
+      fade.addColorStop(0.16, 'rgba(0,0,0,0.85)');
+      fade.addColorStop(0.32, 'rgba(0,0,0,0.4)');
+      fade.addColorStop(0.6, 'rgba(0,0,0,0.14)');
+      fade.addColorStop(1, 'rgba(0,0,0,0)');
+      smearCtx.fillStyle = fade;
+      // NB: destination-in also clears pixels OUTSIDE the filled rect, so fill the whole canvas;
+      // below `top` the gradient clamps to its first stop (alpha 1) and keeps the fray intact.
+      smearCtx.fillRect(0, 0, sw, sh);
+
+      // Hairline horizontal breaks so streaks look fragmented rather than like solid bars.
+      smearCtx.globalCompositeOperation = 'destination-out';
+      smearCtx.fillStyle = '#000';
+      const breaks = Math.round(40 + dissolve * 60);
+      for (let b = 0; b < breaks; b++) {
+        const by = top - band * 0.6 - hash(b * 9.1 + fast * 0.41) * maxLen;
+        const bx = hash(b * 4.7 + fast * 0.13) * sw;
+        smearCtx.fillRect(bx, by, 6 * dpr + hash(b * 2.3) * 30 * dpr, Math.max(1, dpr));
+      }
+      smearCtx.globalCompositeOperation = 'source-over';
+      return true;
+    };
+
     const drawTimer = (
       displayText: string,
       dt: number,
@@ -994,8 +1188,19 @@ export function StageCanvas({
       }
 
       if (useLayer && glyphCtx) {
-        erodeTimerTopEdge(glyphCtx, performance.now(), dissolve, redMode);
+        const nowMs = performance.now();
+        const hasSmear = smearGlyphUpward(nowMs, dissolve, displayText, redMode);
+        // The coarse block erosion fights the fine fibres; keep it only for Crimson Overdrive.
+        if (!hasSmear || redMode) erodeTimerTopEdge(glyphCtx, nowMs, dissolve, redMode);
         ctx.drawImage(glyphCanvas, 0, 0, w, h);
+        // melted part of the digits (same pixels, same brightness -> no seam)
+        // additive so only the lit pixels melt; the glyph's dark backing plate adds nothing
+        if (hasSmear) {
+          ctx.save();
+          ctx.globalCompositeOperation = 'lighter';
+          ctx.drawImage(smearCanvas, 0, 0, w, h);
+          ctx.restore();
+        }
       }
     };
 
