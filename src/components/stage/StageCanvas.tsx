@@ -268,7 +268,9 @@ export function StageCanvas({
       const prevH = h || nextH;
       w = nextW;
       h = nextH;
-      dpr = Math.min(2, window.devicePixelRatio || 1);
+      // phones (touch pointer) render at 1x: far fewer pixels and dissolve columns per frame
+      const coarse = window.matchMedia('(pointer: coarse)').matches;
+      dpr = coarse ? 1 : Math.min(2, window.devicePixelRatio || 1);
       canvas.width = Math.round(w * dpr);
       canvas.height = Math.round(h * dpr);
       snapshot.width = canvas.width;
@@ -700,17 +702,13 @@ export function StageCanvas({
         } else if (p.kind === 'bar') {
           const grad = ctx.createLinearGradient(0, y, 0, y + len);
           grad.addColorStop(0, `rgba(${ink},0)`);
-          grad.addColorStop(0.25, `rgba(${ink},${(a * 0.65).toFixed(3)})`);
-          grad.addColorStop(0.55, `rgba(255,255,255,${a.toFixed(3)})`);
-          grad.addColorStop(0.85, `rgba(${ink},${(a * 0.55).toFixed(3)})`);
+          grad.addColorStop(0.28, `rgba(${ink},${(a * 0.14).toFixed(3)})`);
+          grad.addColorStop(0.5, `rgba(${ink},${(a * 0.22).toFixed(3)})`);
+          grad.addColorStop(0.74, `rgba(${ink},${(a * 0.12).toFixed(3)})`);
           grad.addColorStop(1, `rgba(${ink},0)`);
 
-          ctx.fillStyle = redMode
-            ? `rgba(255,48,38,${(a * 0.35).toFixed(3)})`
-            : `rgba(110,175,255,${(a * 0.28).toFixed(3)})`;
-          ctx.fillRect(x - 1.5, y, p.width + 3, len);
           ctx.fillStyle = grad;
-          ctx.fillRect(x, y, p.width, len);
+          ctx.fillRect(x - 1, y, p.width + 2.5, len);
         } else {
           const grad = ctx.createLinearGradient(0, y, 0, y + len);
           grad.addColorStop(0, `rgba(${ink},0)`);
