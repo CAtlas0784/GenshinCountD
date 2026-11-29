@@ -1360,7 +1360,6 @@ export function StageCanvas({
       const cx = layout.cx;
       const cy = layout.cy;
       const ink = redMode ? '255,96,82' : '224,238,255';
-      const beamInk = redMode ? '255,140,126' : '232,240,255';
 
       if (p < 0.35 && snapCtx) {
         const q = 1 - p / 0.35;
@@ -1405,13 +1404,6 @@ export function StageCanvas({
           ctx.stroke();
         }
 
-        const wipeX = -w * 0.3 + p * w * 1.6;
-        const grad = ctx.createLinearGradient(wipeX - w * 0.35, 0, wipeX + w * 0.25, 0);
-        grad.addColorStop(0, 'rgba(255,255,255,0)');
-        grad.addColorStop(0.5, `rgba(${beamInk},${(0.28 * intensity * (1 - p)).toFixed(3)})`);
-        grad.addColorStop(1, 'rgba(255,255,255,0)');
-        ctx.fillStyle = grad;
-        ctx.fillRect(0, 0, w, h);
         ctx.restore();
       }
     };
