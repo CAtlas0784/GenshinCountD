@@ -637,8 +637,10 @@ export function AudioStudio({ onClose }: { onClose: () => void }) {
                 onChange={(v) => patchTrack({ fadeInSec: v })}
               />
               <ParamSlider
-                label="FADE OUT"
-                valueText={settings.fadeOutSec <= 0.01 ? 'Off (Loop)' : `${settings.fadeOutSec.toFixed(1)}s`}
+                label="CROSSFADE / OUT"
+                valueText={
+                  settings.fadeOutSec <= 0.01 ? 'Auto / Loop' : `${settings.fadeOutSec.toFixed(1)}s xfade`
+                }
                 value={settings.fadeOutSec}
                 min={0}
                 max={6}

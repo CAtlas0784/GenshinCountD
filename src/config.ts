@@ -154,8 +154,8 @@ export const BGM = {
   loopEndSec: 0,
   /** Smooth fade-in duration (seconds) when the first song starts. */
   fadeInSec: 1.4,
-  /** Crossfade (seconds) between consecutive tracks inside the same multi-track playlist. */
-  trackFadeSec: 0.85,
+  /** Default equal-power crossfade overlap (seconds) between consecutive tracks & Studio switches when per-track fadeOutSec is 0. */
+  trackFadeSec: 1.5,
   /** Set `true` to wait until the loading intro finishes before starting BGM. */
   startAfterIntro: false,
   /** Optional explicit URL (e.g. '/audio/bgm.wav'). Leave '' to auto-load folders in `src/audio/`. */
@@ -209,7 +209,7 @@ export const BGM_TRANSITION = {
  * Periodic expanding ring sweep settings (`0` disables periodic sweeps).
  */
 export const SWEEP = {
-  /** Seconds between periodic ring sweeps during normal countdown. */
+  /** Seconds between periodic ring sweeps during normal countdown (`0` disables periodic sweeps). */
   intervalSec: 10,
   /** Faster interval (seconds) as countdown nears 0 or during Crimson Overdrive. */
   zeroIntervalSec: 4.8,

@@ -15,6 +15,7 @@ import {
   listAllBgmTracks,
   mergeTrackSettings,
   resolveBgmStageId,
+  resolveCrossfadeDurationSec,
   resolveStagePlaylist,
   resolveTrackBounds,
   type BgmTrackInfo,
@@ -117,6 +118,12 @@ class SoundEngine {
   private master: GainNode | null = null;
   private sfxBus: GainNode | null = null;
   private bgmLevel: GainNode | null = null;
+  private bgmAnalyser: AnalyserNode | null = null;
+  private timeDomainBins: Float32Array<ArrayBuffer> | null = null;
+  private bassAvg = 0;
+  private prevSubEnergy = 0;
+  private hitEnvelope = 0;
+  private lastEnergyMs = 0;
   private dry: GainNode | null = null;
   private wet: GainNode | null = null;
   private transitionReverb: GainNode | null = null;
@@ -487,6 +494,21 @@ class SoundEngine {
       transConvolver.connect(transLp);
       transLp.connect(master);
 
+      // Dry kick-punch sidechain (pre-reverb so 3s reverb tails never smear kick transients)
+      const kickBand = ctx.createBiquadFilter();
+      kickBand.type = 'bandpass';
+      kickBand.frequency.value = 105;
+      kickBand.Q.value = 0.9;
+      const kickNorm = ctx.createGain();
+      kickNorm.gain.value = 1 / Math.max(0.2, this.clampVol(BGM.volume));
+      const bgmAnalyser = ctx.createAnalyser();
+      bgmAnalyser.fftSize = 256;
+      bgmLevel.connect(kickBand);
+      kickBand.connect(kickNorm);
+      kickNorm.connect(bgmAnalyser);
+      this.bgmAnalyser = bgmAnalyser;
+      this.timeDomainBins = new Float32Array(new ArrayBuffer(bgmAnalyser.fftSize * 4));
+
       const dry = ctx.createGain();
       dry.gain.value = 1;
       dry.connect(sfxBus);
@@ -509,6 +531,7 @@ class SoundEngine {
       bassBus.curve = this.makeSaturationCurve(3.4);
       bassBus.oversample = '2x';
       bassBus.connect(sfxBus);
+      bassBus.connect(kickBand);
 
       // Deep long 2.4s low-passed cathedral reverb specifically for rainbow bass drops
       const bassConvolver = ctx.createConvolver();
@@ -557,6 +580,64 @@ class SoundEngine {
 
   isReady(): boolean {
     return this.unlocked && this.ctx?.state === 'running';
+  }
+
+  /** Dry 105Hz bandpass linear-RMS kick/drop onset detector (immune to reverb & sub-drone walls). */
+  getMusicEnergy(): { level: number; bass: number; hit: number } {
+    const an = this.bgmAnalyser;
+    const samples = this.timeDomainBins;
+    const ctx = this.ctx;
+    if (
+      this.destroyed ||
+      this.muted ||
+      !an ||
+      !samples ||
+      !ctx ||
+      ctx.state !== 'running' ||
+      (!this.activeVoice && this.fadingVoices.size === 0 && performance.now() > this.phaseBassEndsAt)
+    ) {
+      this.bassAvg *= 0.85;
+      this.prevSubEnergy = 0;
+      this.hitEnvelope *= 0.8;
+      return { level: 0, bass: 0, hit: 0 };
+    }
+    const now = performance.now();
+    const dt =
+      this.lastEnergyMs > 0 ? Math.min(0.05, Math.max(0.004, (now - this.lastEnergyMs) / 1000)) : 0.016;
+    this.lastEnergyMs = now;
+
+    an.getFloatTimeDomainData(samples);
+    let sumSq = 0;
+    let peak = 0;
+    for (let i = 0; i < samples.length; i++) {
+      const s = samples[i];
+      sumSq += s * s;
+      const a = Math.abs(s);
+      if (a > peak) peak = a;
+    }
+    const rms = Math.sqrt(sumSq / Math.max(1, samples.length));
+    const energy = Math.min(1.5, rms * 2.4 + peak * 0.45);
+
+    // Slow adaptive baseline (~260ms) so kick spikes punch cleanly even over heavy sustained bass
+    const avgAlpha = 1 - Math.exp(-dt * 3.8);
+    this.bassAvg += (energy - this.bassAvg) * avgAlpha;
+
+    const ratio = energy / Math.max(0.035, this.bassAvg);
+    const flux = energy - this.prevSubEnergy;
+    this.prevSubEnergy = energy;
+
+    if (energy > 0.05 && (ratio > 1.24 || (ratio > 1.14 && flux > 0.04))) {
+      const impulse = Math.min(1, (ratio - 1.12) * 2.2 + Math.max(0, flux) * 2.4);
+      if (impulse > this.hitEnvelope) {
+        this.hitEnvelope = impulse;
+      }
+    }
+
+    const hit = this.hitEnvelope;
+    this.hitEnvelope *= Math.exp(-dt * 13);
+    if (this.hitEnvelope < 0.008) this.hitEnvelope = 0;
+
+    return { level: Math.min(1, energy), bass: Math.min(1, rms * 3.2), hit };
   }
 
   unlock(): boolean {
@@ -723,6 +804,8 @@ class SoundEngine {
     this.master = null;
     this.sfxBus = null;
     this.bgmLevel = null;
+    this.bgmAnalyser = null;
+    this.timeDomainBins = null;
     this.transitionReverb = null;
     this.dry = null;
     this.wet = null;
@@ -765,7 +848,7 @@ class SoundEngine {
     );
   }
 
-  private reconcileVoiceWithClock(av: BgmVoice) {
+  private reconcileVoiceWithClock(av: BgmVoice, immediate = false) {
     const pl = this.stagePlaylist;
     if (!pl || !this.isClockSyncActive() || av.fadingOut) return;
     const targetMs = getEffectiveTargetMs(DEFAULT_TARGET_MS);
@@ -773,6 +856,9 @@ class SoundEngine {
     if (!expected || expected.inBridgeDelayMs > 0) return;
 
     if (expected.track.id !== av.track.id) {
+      const voiceAgeSec = Math.max(0, (this.ctx?.currentTime ?? av.anchorCtxTime) - av.anchorCtxTime);
+      // Avoid reverting a crossfaded incoming track within +/-450ms of the sync seam.
+      if (!immediate && voiceAgeSec < 0.45) return;
       this.cleanupVoice(this.activeVoice);
       this.activeVoice = null;
       this.stopFadingVoices();
@@ -810,12 +896,13 @@ class SoundEngine {
     );
   }
 
-  private schedulePerceptualFade(
+  private scheduleEqualPowerFade(
     gainParam: AudioParam,
     from: number,
     to: number,
     startSec: number,
     durationSec: number,
+    curve: 'cosOut' | 'sinIn',
   ) {
     gainParam.cancelScheduledValues(startSec);
     const safeFrom = Math.max(0.0001, from);
@@ -825,15 +912,69 @@ class SoundEngine {
       gainParam.linearRampToValueAtTime(safeTo, startSec + Math.max(0.012, durationSec));
       return;
     }
-    const steps = 8;
-    const rising = safeTo > safeFrom;
+    const steps = 16;
     for (let i = 1; i <= steps; i++) {
       const u = i / steps;
-      const amp = rising
-        ? safeFrom + (safeTo - safeFrom) * Math.pow(u, 2.0)
-        : safeTo + (safeFrom - safeTo) * Math.pow(1 - u, 2.0);
+      const weight =
+        curve === 'sinIn' ? Math.sin(u * Math.PI * 0.5) : Math.cos(u * Math.PI * 0.5);
+      const amp =
+        curve === 'sinIn'
+          ? safeFrom + (safeTo - safeFrom) * weight
+          : safeTo + (safeFrom - safeTo) * weight;
       gainParam.linearRampToValueAtTime(Math.max(0.0001, amp), startSec + durationSec * u);
     }
+  }
+
+  private schedulePerceptualFade(
+    gainParam: AudioParam,
+    from: number,
+    to: number,
+    startSec: number,
+    durationSec: number,
+  ) {
+    this.scheduleEqualPowerFade(
+      gainParam,
+      from,
+      to,
+      startSec,
+      durationSec,
+      to > from ? 'sinIn' : 'cosOut',
+    );
+  }
+
+  private crossfadeOutVoice(voice: BgmVoice, durationSec: number) {
+    const ctx = this.ctx;
+    if (!ctx || ctx.state !== 'running' || this.destroyed) {
+      this.cleanupVoice(voice);
+      return;
+    }
+    this.stopFadingVoices();
+    this.fadingVoices.add(voice);
+    voice.src.onended = null;
+    voice.looping = false;
+    voice.src.loop = false;
+    voice.fadingOut = true;
+
+    const t = ctx.currentTime;
+    const dur = Math.max(0.05, durationSec);
+    this.scheduleEqualPowerFade(
+      voice.tailGain.gain,
+      Math.max(0.0001, voice.tailGain.gain.value),
+      0.0001,
+      t,
+      dur,
+      'cosOut',
+    );
+    const stopAt = t + dur + 0.06;
+    try {
+      voice.src.stop(stopAt);
+    } catch {
+      // ignore if already stopped
+    }
+    voice.stopTimer = window.setTimeout(() => {
+      voice.stopTimer = null;
+      this.cleanupVoice(voice);
+    }, dur * 1000 + 100);
   }
 
   private applyLiveSettingsToVoice(voice: BgmVoice, settings: EffectiveTrackSettings) {
@@ -1355,7 +1496,8 @@ class SoundEngine {
     buf: AudioBuffer,
     epoch: number,
     explicitOffsetSec?: number,
-    quickFade: boolean | 'seam' = false,
+    quickFade: boolean | 'seam' | { crossfadeSec: number } = false,
+    preserveFading = false,
   ) {
     if (this.destroyed || epoch !== this.bgmEpoch || this.muted || this.bgmPaused) return;
     if (BGM.startAfterIntro && !this.stageRevealed) return;
@@ -1364,7 +1506,9 @@ class SoundEngine {
     if (!ctx || ctx.state !== 'running' || !this.bgmLevel || !this.transitionReverb || !pl) return;
 
     this.clearBgmTimers();
-    this.stopFadingVoices();
+    if (!preserveFading) {
+      this.stopFadingVoices();
+    }
     this.cleanupVoice(this.activeVoice);
     this.pausedAtSec = 0;
 
@@ -1399,19 +1543,21 @@ class SoundEngine {
     const tailGain = ctx.createGain();
     const t = ctx.currentTime;
     const fadeSec =
-      quickFade === true
-        ? Math.min(0.05, Math.max(0.02, settings.fadeInSec))
-        : quickFade === 'seam'
-          ? Math.min(0.28, Math.max(0.02, settings.fadeInSec))
-          : Math.max(0.01, settings.fadeInSec);
+      typeof quickFade === 'object'
+        ? Math.max(0.03, quickFade.crossfadeSec)
+        : quickFade === true
+          ? Math.min(0.05, Math.max(0.02, settings.fadeInSec))
+          : quickFade === 'seam'
+            ? Math.min(0.28, Math.max(0.02, settings.fadeInSec))
+            : Math.max(0.01, settings.fadeInSec);
 
     if (fadeSec <= 0.025) {
       tailGain.gain.setValueAtTime(1, t);
     } else {
-      this.schedulePerceptualFade(tailGain.gain, 0.0001, 1, t, fadeSec);
+      this.scheduleEqualPowerFade(tailGain.gain, 0.0001, 1, t, fadeSec, 'sinIn');
     }
 
-    // Route trackGain & tailGain BEFORE dry/wet split so Fade-In and Fade-Out govern 100% of wet reverb too.
+    // Route trackGain & tailGain BEFORE dry/wet split so Fade-In and Crossfade govern 100% of wet reverb too.
     src.connect(hpFilter);
     hpFilter.connect(filter);
     filter.connect(trackGain);
@@ -1432,11 +1578,15 @@ class SoundEngine {
       const nextTrack = singleLoop ? null : this.peekNextTrack();
       if (nextTrack && buf.duration > 4) {
         const realLeft = Math.max(0, (bounds.endSec - startOffset) / settings.playbackRate);
-        if (realLeft > 3.5) {
+        const leadSec = Math.max(
+          3.5,
+          (settings.fadeOutSec > 0.05 ? settings.fadeOutSec : BGM.trackFadeSec) + 2.5,
+        );
+        if (realLeft > leadSec) {
           this.bgmPrewarmTimer = window.setTimeout(() => {
             this.bgmPrewarmTimer = null;
             if (epoch === this.bgmEpoch) void this.fetchAndDecodeTrack(nextTrack.url);
-          }, (realLeft - 3.5) * 1000);
+          }, (realLeft - leadSec) * 1000);
         }
       }
     }
@@ -1504,19 +1654,76 @@ class SoundEngine {
       const pos = this.getVoicePositionSec(av);
       const boundary =
         av.singleLoop && av.anchorTrackSec <= av.loopEnd + 0.08 ? av.loopEnd : av.endSec;
-      const effFadeOut = av.singleLoop
-        ? av.fadeOutSec
-        : av.fadeOutSec > 0.01
-          ? av.fadeOutSec
-          : BGM.trackFadeSec;
-      const maxFadeSpan = Math.max(0.05, boundary - (av.singleLoop ? Math.min(av.anchorTrackSec, av.loopStart) : av.anchorTrackSec));
-      const fadeTrackSpan = Math.min(maxFadeSpan, effFadeOut * av.rate);
+      const segStart = av.singleLoop
+        ? av.anchorTrackSec <= av.loopStart + 0.08
+          ? av.anchorTrackSec
+          : av.loopStart
+        : av.anchorTrackSec;
+      const curSegReal = Math.max(0.05, (boundary - segStart) / av.rate);
+      const loopSpanReal = av.singleLoop
+        ? Math.max(0.05, (av.loopEnd - av.loopStart) / av.rate)
+        : curSegReal;
+      const refReal = av.singleLoop ? Math.min(curSegReal, loopSpanReal) : curSegReal;
+      const xfadeSec = BGM.loop
+        ? resolveCrossfadeDurationSec(av.fadeOutSec, av.singleLoop, refReal)
+        : av.fadeOutSec > 0.05
+          ? Math.min(curSegReal * 0.45, av.fadeOutSec)
+          : 0;
+      const xfadeTrackSpan = xfadeSec * av.rate;
 
-      if (!av.fadingOut && effFadeOut > 0.01 && pos >= boundary - fadeTrackSpan) {
+      if (!av.fadingOut && xfadeSec > 0.05 && pos >= boundary - xfadeTrackSpan) {
+        const overlapSec = Math.max(0.05, (boundary - pos) / av.rate);
+
+        if (av.singleLoop && BGM.loop) {
+          this.clearBgmTimers();
+          this.activeVoice = null;
+          this.crossfadeOutVoice(av, overlapSec);
+          const nextEpoch = ++this.bgmEpoch;
+          this.startTrackFromBuffer(
+            track,
+            buf,
+            nextEpoch,
+            av.loopStart,
+            { crossfadeSec: overlapSec },
+            true,
+          );
+          return;
+        }
+
+        if (!av.singleLoop && BGM.loop) {
+          this.advancePlaylistCursor(track.id);
+          const nextTrack =
+            this.stageTrackOrder[this.stageTrackPos % this.stageTrackOrder.length];
+          const nextBuf = nextTrack ? this.bgmCache.get(nextTrack.url) : undefined;
+          if (nextTrack && nextBuf) {
+            this.clearBgmTimers();
+            this.activeVoice = null;
+            this.crossfadeOutVoice(av, overlapSec);
+            const nextEpoch = ++this.bgmEpoch;
+            const nextSettings = this.getEffectiveSettings(nextTrack);
+            const nextBounds = this.resolveLoopBounds(nextBuf.duration, nextSettings);
+            this.startTrackFromBuffer(
+              nextTrack,
+              nextBuf,
+              nextEpoch,
+              nextBounds.startSec,
+              { crossfadeSec: overlapSec },
+              true,
+            );
+            return;
+          }
+          if (nextTrack) void this.fetchAndDecodeTrack(nextTrack.url);
+        }
+
         av.fadingOut = true;
-        const ct = this.ctx.currentTime;
-        const remReal = Math.max(0.04, (boundary - pos) / av.rate);
-        this.schedulePerceptualFade(av.tailGain.gain, av.tailGain.gain.value, 0.0001, ct, remReal);
+        this.scheduleEqualPowerFade(
+          av.tailGain.gain,
+          Math.max(0.0001, av.tailGain.gain.value),
+          0.0001,
+          this.ctx.currentTime,
+          overlapSec,
+          'cosOut',
+        );
       }
 
       if (pos >= boundary - 0.02) {
@@ -1529,7 +1736,7 @@ class SoundEngine {
           const nextEpoch = ++this.bgmEpoch;
           this.startTrackFromBuffer(track, buf, nextEpoch, av.loopStart, false);
         } else if (BGM.loop) {
-          this.advancePlaylistCursor(track.id);
+          if (!av.fadingOut) this.advancePlaylistCursor(track.id);
           this.scheduleNextTrackPlayback(0);
         } else {
           this.notify();
@@ -1694,7 +1901,7 @@ class SoundEngine {
           this.stagePlaylist.mode,
         );
       }
-      this.reconcileVoiceWithClock(this.activeVoice);
+      this.reconcileVoiceWithClock(this.activeVoice, true);
     } else if (this.bgmDropTimer === null) {
       this.maybeStartBgm();
     }
@@ -1831,6 +2038,7 @@ class SoundEngine {
   }
 
   private selectStudioTrackLocal(trackId: string, broadcast: boolean) {
+    if (this.destroyed) return;
     this.manualStudioControl = true;
     const pl = this.stagePlaylist;
     if (!pl) return;
@@ -1844,13 +2052,66 @@ class SoundEngine {
     this.stageTrackPos = idx;
     this.bgmPaused = false;
     this.pausedAtSec = 0;
-    this.clearBgmTimers();
-    this.cleanupVoice(this.activeVoice);
-    this.activeVoice = null;
-    this.stopFadingVoices();
     this.cancelPendingPhaseBass();
-    this.scheduleNextTrackPlayback(0);
-    this.notify();
+
+    const targetTrack = this.stageTrackOrder[idx];
+    const hasPlayingVoice =
+      Boolean(this.activeVoice) && !this.muted && this.ctx?.state === 'running';
+
+    if (hasPlayingVoice && targetTrack && targetTrack.id !== this.activeVoice?.track.id) {
+      this.clearBgmTimers();
+      const epoch = ++this.bgmEpoch;
+      this.bgmLoadingEpoch = epoch;
+      this.currentTrackMeta = targetTrack;
+      this.notify();
+
+      void this.fetchAndDecodeTrack(targetTrack.url).then((buf) => {
+        if (this.bgmLoadingEpoch === epoch) this.bgmLoadingEpoch = null;
+        if (this.destroyed || !buf || epoch !== this.bgmEpoch || this.bgmPaused || this.muted) {
+          return;
+        }
+        this.runtimeDurations.set(targetTrack.id, buf.duration);
+        const cur = this.activeVoice;
+        const targetSettings = this.getEffectiveSettings(targetTrack);
+        const targetBounds = this.resolveLoopBounds(buf.duration, targetSettings);
+        if (cur && this.ctx?.state === 'running') {
+          const outSettings = this.getEffectiveSettings(cur.track);
+          const outRemReal = Math.max(
+            0.25,
+            (cur.endSec - this.getVoicePositionSec(cur)) / Math.max(0.2, cur.rate),
+          );
+          const inReal = Math.max(
+            0.25,
+            (targetBounds.endSec - targetBounds.startSec) /
+              Math.max(0.2, targetSettings.playbackRate),
+          );
+          const requestedXfade =
+            outSettings.fadeOutSec > 0.05 ? outSettings.fadeOutSec : BGM.trackFadeSec;
+          const xfadeSec = Math.max(0.2, Math.min(requestedXfade, outRemReal, inReal * 0.45));
+          this.clearBgmTimers();
+          this.activeVoice = null;
+          this.crossfadeOutVoice(cur, xfadeSec);
+          this.startTrackFromBuffer(
+            targetTrack,
+            buf,
+            epoch,
+            targetBounds.startSec,
+            { crossfadeSec: xfadeSec },
+            true,
+          );
+        } else {
+          this.startTrackFromBuffer(targetTrack, buf, epoch, targetBounds.startSec, false);
+        }
+      });
+    } else {
+      this.clearBgmTimers();
+      this.cleanupVoice(this.activeVoice);
+      this.activeVoice = null;
+      this.stopFadingVoices();
+      this.scheduleNextTrackPlayback(0);
+      this.notify();
+    }
+
     if (broadcast) {
       this.emitDevStudioMsg({ type: 'select-track', trackId });
     }

@@ -208,6 +208,22 @@ export function resolveTrackBounds(
 }
 
 /**
+ * Resolve true equal-power crossfade overlap duration in real playback seconds.
+ * Single-track loops with fadeOutSec <= 0.05 use gapless native looping (0 overlap).
+ */
+export function resolveCrossfadeDurationSec(
+  outFadeOutSec: number,
+  singleLoop: boolean,
+  maxAvailableRealSec: number,
+  fallbackTrackFadeSec = BGM.trackFadeSec,
+): number {
+  if (singleLoop && outFadeOutSec <= 0.05) return 0;
+  const requested = outFadeOutSec > 0.05 ? outFadeOutSec : fallbackTrackFadeSec;
+  if (requested <= 0.05) return 0;
+  return Math.max(0, Math.min(requested, Math.max(0, maxAvailableRealSec * 0.45)));
+}
+
+/**
  * Merge Global BGM -> Stage Rule -> `BGM_TRACKS[id | name]` -> live Studio override.
  */
 export function mergeTrackSettings(

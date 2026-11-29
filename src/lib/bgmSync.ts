@@ -1,7 +1,8 @@
-import { BGM_STAGES, BGM_TRANSITION, type BgmStageId } from '../config';
+import { BGM, BGM_STAGES, BGM_TRANSITION, type BgmStageId } from '../config';
 import {
   getTrackKnownDuration,
   mergeTrackSettings,
+  resolveCrossfadeDurationSec,
   resolveTrackBounds,
   type BgmTrackInfo,
   type ResolvedPlaylist,
@@ -96,10 +97,15 @@ export function resolveSyncedBgmTarget(
     }
 
     const boundary = bounds.loopEnd;
-    const pass1Real = Math.max(0.1, (boundary - bounds.startSec) / settings.playbackRate);
-    const loopReal = Math.max(0.1, (boundary - bounds.loopStart) / settings.playbackRate);
+    const rawPass1Real = Math.max(0.1, (boundary - bounds.startSec) / settings.playbackRate);
+    const rawLoopReal = Math.max(0.1, (boundary - bounds.loopStart) / settings.playbackRate);
+    const xfadeSec = BGM.loop
+      ? resolveCrossfadeDurationSec(settings.fadeOutSec, true, Math.min(rawPass1Real, rawLoopReal))
+      : 0;
+    const pass1Step = Math.max(0.1, rawPass1Real - xfadeSec);
+    const loopStep = Math.max(0.1, rawLoopReal - xfadeSec);
 
-    if (elapsedSec < pass1Real) {
+    if (elapsedSec < pass1Step) {
       return {
         inBridgeDelayMs: 0,
         track,
@@ -110,7 +116,7 @@ export function resolveSyncedBgmTarget(
       };
     }
 
-    const intoLoop = (elapsedSec - pass1Real) % loopReal;
+    const intoLoop = (elapsedSec - pass1Step) % loopStep;
     return {
       inBridgeDelayMs: 0,
       track,
@@ -124,7 +130,7 @@ export function resolveSyncedBgmTarget(
   // Multi-track stage ('sequence' or deterministic per-cycle 'shuffle')
   const metaMap = new Map<
     string,
-    { settings: ReturnType<typeof mergeTrackSettings>; bounds: ReturnType<typeof resolveTrackBounds>; realDur: number }
+    { settings: ReturnType<typeof mergeTrackSettings>; bounds: ReturnType<typeof resolveTrackBounds>; stepReal: number }
   >();
   let totalCycleSec = 0;
 
@@ -133,9 +139,11 @@ export function resolveSyncedBgmTarget(
     if (!rawDur) return null;
     const settings = mergeTrackSettings(t, stageRule);
     const bounds = resolveTrackBounds(rawDur, settings);
-    const realDur = Math.max(0.1, (bounds.endSec - bounds.startSec) / settings.playbackRate);
-    metaMap.set(t.id, { settings, bounds, realDur });
-    totalCycleSec += realDur;
+    const rawSpan = Math.max(0.1, (bounds.endSec - bounds.startSec) / settings.playbackRate);
+    const xfadeSec = BGM.loop ? resolveCrossfadeDurationSec(settings.fadeOutSec, false, rawSpan) : 0;
+    const stepReal = Math.max(0.1, rawSpan - xfadeSec);
+    metaMap.set(t.id, { settings, bounds, stepReal });
+    totalCycleSec += stepReal;
   }
 
   if (totalCycleSec <= 0.05) return null;
@@ -162,8 +170,8 @@ export function resolveSyncedBgmTarget(
   for (let i = 0; i < trackOrder.length; i++) {
     const track = trackOrder[i];
     const meta = metaMap.get(track.id)!;
-    if (posInCycle < meta.realDur || i === trackOrder.length - 1) {
-      const clampedReal = Math.max(0, Math.min(posInCycle, meta.realDur - 0.03));
+    if (posInCycle < meta.stepReal || i === trackOrder.length - 1) {
+      const clampedReal = Math.max(0, Math.min(posInCycle, meta.stepReal - 0.03));
       const offsetSec = Math.min(
         meta.bounds.endSec - 0.03,
         meta.bounds.startSec + clampedReal * meta.settings.playbackRate,
@@ -177,7 +185,7 @@ export function resolveSyncedBgmTarget(
         isPass1: true,
       };
     }
-    posInCycle -= meta.realDur;
+    posInCycle -= meta.stepReal;
   }
 
   const fallback = trackOrder[0];
