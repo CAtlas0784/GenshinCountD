@@ -295,11 +295,13 @@ body {
   place-items: center;
 }
 
+/* oversized on purpose so nothing the relic does gets clipped; mirrors WIDE/ABOVE/BELOW */
 .emblem-cube-canvas {
   position: absolute;
-  inset: -8%;
-  width: 116%;
-  height: 116%;
+  left: -40%;
+  top: -85%;
+  width: 180%;
+  height: 230%;
   opacity: 0.7;
 }
 
@@ -498,5 +500,55 @@ body {
   .intro-stars,
   .atmosphere-grain {
     animation: none !important;
+  }
+}
+
+/* ------------------------------------------------------------ phones */
+
+/* Blur filters and blend modes over a canvas that repaints every frame are what make phones
+   stutter. The gradients underneath are already soft, so they go. */
+@media (pointer: coarse) {
+  .atmosphere-bloom,
+  .atmosphere-aurora,
+  .atmosphere-bottom-stars,
+  .emblem-glow {
+    filter: none;
+  }
+
+  /* tilting the phone slides these layers: overshoot the screen so no edge ever shows */
+  .atmosphere-aurora {
+    inset: 52% -30% -14% -30%;
+  }
+
+  .atmosphere-bottom-stars {
+    left: -48px;
+    right: -48px;
+    bottom: -20px;
+  }
+
+  .atmosphere-beam {
+    filter: none;
+    animation: none;
+    -webkit-mask-image: linear-gradient(90deg, transparent, #000 40%, #000 60%, transparent);
+    mask-image: linear-gradient(90deg, transparent, #000 40%, #000 60%, transparent);
+  }
+
+  .atmosphere-stars,
+  .intro-stars {
+    animation: none;
+  }
+
+  .atmosphere-grain {
+    display: none;
+  }
+
+  .atmosphere-scanlines {
+    mix-blend-mode: normal;
+    opacity: 0.3;
+  }
+
+  .intro-skip,
+  .sfx-toggle {
+    backdrop-filter: none;
   }
 }

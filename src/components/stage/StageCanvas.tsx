@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react';
 import { FORCED_DISSOLVE, GLITCH_SCALE, SWEEP, TIME_SCALE, remainingMs } from '../../config';
 import { resolveBgmStageId } from '../../lib/bgm';
+import { LOW_POWER, startGyro, tilt } from '../../lib/motion';
 import { sfx } from '../../lib/sfx';
 import { dissolveLevel, formatTimer, tensionLevel } from '../../lib/time';
 import {
@@ -51,7 +52,9 @@ interface Layout {
   slots: { x: number; w: number; isColon: boolean }[];
 }
 
-function computeLayout(w: number, h: number, text: string): Layout {
+function computeLayout(w: number, h: number, text: string, dpr = 1): Layout {
+  // digits sit on whole device pixels: cached glyphs, dissolve holes and streaks line up exactly
+  const snap = (v: number) => Math.round(v * dpr) / dpr;
   const digitCount = text.replace(/:/g, '').length || 8;
   const dh = clamp(Math.min(w * 0.052, h * 0.12, (w * 0.37) / 5.86), 38, 112);
   const dw = dh * CELL.digit;
@@ -69,7 +72,7 @@ function computeLayout(w: number, h: number, text: string): Layout {
   for (const ch of text) {
     const isColon = ch === ':';
     const sw = isColon ? colonW : dw;
-    slots.push({ x: cursor, w: sw, isColon });
+    slots.push({ x: snap(cursor), w: sw, isColon });
     cursor += sw + gap;
   }
 
@@ -85,7 +88,7 @@ function computeLayout(w: number, h: number, text: string): Layout {
     cx,
     cy,
     originX: startX,
-    originY: cy - dh / 2,
+    originY: snap(cy - dh / 2),
     slots,
   };
 }
@@ -173,6 +176,9 @@ export function StageCanvas({
     let pointerY = 0;
     let camX = 0;
     let camY = 0;
+    const stopGyro = reducedRef.current ? () => {} : startGyro();
+    let shownX = 0;
+    let shownY = 0;
     const onPointer = (e: PointerEvent) => {
       pointerX = (e.clientX / Math.max(1, window.innerWidth)) * 2 - 1;
       pointerY = (e.clientY / Math.max(1, window.innerHeight)) * 2 - 1;
@@ -228,8 +234,7 @@ export function StageCanvas({
       w = nextW;
       h = nextH;
       // phones (touch pointer) render at 1x: far fewer pixels and dissolve columns per frame
-      const coarse = window.matchMedia('(pointer: coarse)').matches;
-      dpr = coarse ? 1 : Math.min(2, window.devicePixelRatio || 1);
+      dpr = LOW_POWER ? 1 : Math.min(2, window.devicePixelRatio || 1);
       canvas.width = Math.round(w * dpr);
       canvas.height = Math.round(h * dpr);
       snapshot.width = canvas.width;
@@ -242,14 +247,110 @@ export function StageCanvas({
       brightCanvas.height = canvas.height;
 
       const activeText = prevText || '00:00:00:00';
-      layout = computeLayout(w, h, activeText);
+      layout = computeLayout(w, h, activeText, dpr);
 
       if (pillars.length === 0) seedPillars();
     };
 
     /* -------------------------------------------------------- glyph drawing */
 
+    /* ------------------------------------------------------- cached shading */
+
+    // shadowBlur and gradients are the costly part of every frame, so each shaded shape is
+    // painted once into a small canvas and blitted from then on
+    const sprites = new Map<string, HTMLCanvasElement>();
+    let spriteSize = '';
+
+    const makeSprite = (
+      key: string,
+      width: number,
+      height: number,
+      paint: (g: CanvasRenderingContext2D) => void,
+    ) => {
+      let cv = sprites.get(key);
+      if (!cv) {
+        cv = document.createElement('canvas');
+        cv.width = Math.max(1, Math.ceil(width));
+        cv.height = Math.max(1, Math.ceil(height));
+        const g = cv.getContext('2d');
+        if (g) paint(g);
+        sprites.set(key, cv);
+      }
+      return cv;
+    };
+
+    /** Blits a glyph (with its glow) from cache; `paint` draws it at the given CSS-px origin. */
+    const blitGlyph = (
+      target: CanvasRenderingContext2D,
+      key: string,
+      x: number,
+      y: number,
+      dh: number,
+      width: number,
+      redMode: boolean,
+      alpha: number,
+      paint: (g: CanvasRenderingContext2D, ox: number, oy: number) => void,
+    ) => {
+      // only one size and one colour are ever kept, which bounds the cache
+      const size = `${dh}@${dpr}${redMode ? 'r' : 'w'}`;
+      if (size !== spriteSize) {
+        for (const k of sprites.keys()) if (k.startsWith('g:')) sprites.delete(k);
+        spriteSize = size;
+      }
+      // generous padding: a clipped glow would show up as a visible box
+      const pad = Math.ceil(dh * 1.05 * dpr) / dpr;
+      const cv = makeSprite(`g:${key}`, (width + pad * 2) * dpr, (dh + pad * 2) * dpr, (g) => {
+        g.setTransform(dpr, 0, 0, dpr, 0, 0);
+        paint(g, pad, pad);
+      });
+      target.globalAlpha = alpha;
+      target.drawImage(cv, x - pad, y - pad, cv.width / dpr, cv.height / dpr);
+      target.globalAlpha = 1;
+    };
+
+    /** 1px-wide vertical strip with the given [offset, alpha] stops, stretched where needed. */
+    const fadeStrip = (ink: string, name: string, stops: [number, number][]) =>
+      makeSprite(`f:${name}:${ink}`, 1, 128, (g) => {
+        const grad = g.createLinearGradient(0, 0, 0, 128);
+        for (const [at, a] of stops) grad.addColorStop(at, `rgba(${ink},${a})`);
+        g.fillStyle = grad;
+        g.fillRect(0, 0, 1, 128);
+      });
+
+    const starGlow = (ink: string) =>
+      makeSprite(`s:${ink}`, 128, 128, (g) => {
+        const grad = g.createRadialGradient(64, 64, 0, 64, 64, 64);
+        grad.addColorStop(0, `rgba(${ink},0.5)`);
+        grad.addColorStop(0.42, `rgba(${ink},0.14)`);
+        grad.addColorStop(1, `rgba(${ink},0)`);
+        g.fillStyle = grad;
+        g.fillRect(0, 0, 128, 128);
+      });
+
     const paintDigit = (
+      target: CanvasRenderingContext2D,
+      ch: string,
+      x: number,
+      y: number,
+      dh: number,
+      redMode: boolean,
+      alpha = 1,
+      dimSkeleton = true,
+      inverted = false,
+    ) => {
+      // zoom cuts draw scaled up (and inverted): keep those live so they stay sharp
+      if (inverted || target.getTransform().a !== dpr) {
+        shadeDigit(target, ch, x, y, dh, redMode, alpha, dimSkeleton, inverted);
+        return;
+      }
+      if (alpha <= 0.01) return;
+      const key = `${ch}${redMode ? 'r' : 'w'}${dimSkeleton ? 'd' : ''}`;
+      blitGlyph(target, key, x, y, dh, dh * CELL.digit, redMode, alpha, (g, ox, oy) =>
+        shadeDigit(g, ch, ox, oy, dh, redMode, 1, dimSkeleton, false),
+      );
+    };
+
+    const shadeDigit = (
       target: CanvasRenderingContext2D,
       ch: string,
       x: number,
@@ -344,6 +445,25 @@ export function StageCanvas({
     };
 
     const paintColon = (
+      target: CanvasRenderingContext2D,
+      x: number,
+      y: number,
+      dh: number,
+      redMode: boolean,
+      alpha: number,
+      inverted = false,
+    ) => {
+      if (inverted || target.getTransform().a !== dpr) {
+        shadeColon(target, x, y, dh, redMode, alpha, inverted);
+        return;
+      }
+      if (alpha <= 0.01) return;
+      blitGlyph(target, `:${redMode ? 'r' : 'w'}`, x, y, dh, dh * CELL.colon, redMode, alpha, (g, ox, oy) =>
+        shadeColon(g, ox, oy, dh, redMode, 1, false),
+      );
+    };
+
+    const shadeColon = (
       target: CanvasRenderingContext2D,
       x: number,
       y: number,
@@ -479,14 +599,7 @@ export function StageCanvas({
       for (const [dx, baseR] of stars) {
         const x = cx + dx;
         const r = baseR * (0.9 + 0.1 * Math.sin(now * 0.0018 + dx * 0.03));
-        const glow = ctx.createRadialGradient(x, cy, 0, x, cy, r * 2.8);
-        glow.addColorStop(0, `rgba(${ink},0.5)`);
-        glow.addColorStop(0.42, `rgba(${ink},0.14)`);
-        glow.addColorStop(1, `rgba(${ink},0)`);
-        ctx.fillStyle = glow;
-        ctx.beginPath();
-        ctx.arc(x, cy, r * 2.8, 0, Math.PI * 2);
-        ctx.fill();
+        ctx.drawImage(starGlow(ink), x - r * 2.8, cy - r * 2.8, r * 5.6, r * 5.6);
 
         ctx.fillStyle = 'rgba(255,255,255,0.95)';
         starPath(ctx, x, cy, r, r, r, 0.1);
@@ -532,22 +645,14 @@ export function StageCanvas({
             ctx.fill();
           }
         } else if (p.kind === 'bar') {
-          const grad = ctx.createLinearGradient(0, y, 0, y + len);
-          grad.addColorStop(0, `rgba(${ink},0)`);
-          grad.addColorStop(0.28, `rgba(${ink},${(a * 0.14).toFixed(3)})`);
-          grad.addColorStop(0.5, `rgba(${ink},${(a * 0.22).toFixed(3)})`);
-          grad.addColorStop(0.74, `rgba(${ink},${(a * 0.12).toFixed(3)})`);
-          grad.addColorStop(1, `rgba(${ink},0)`);
-
-          ctx.fillStyle = grad;
-          ctx.fillRect(x - 1, y, p.width + 2.5, len);
+          const strip = fadeStrip(ink, 'bar', [[0, 0], [0.28, 0.14], [0.5, 0.22], [0.74, 0.12], [1, 0]]);
+          ctx.globalAlpha = a;
+          ctx.drawImage(strip, x - 1, y, p.width + 2.5, len);
+          ctx.globalAlpha = 1;
         } else {
-          const grad = ctx.createLinearGradient(0, y, 0, y + len);
-          grad.addColorStop(0, `rgba(${ink},0)`);
-          grad.addColorStop(0.5, `rgba(${ink},${a.toFixed(3)})`);
-          grad.addColorStop(1, `rgba(${ink},0)`);
-          ctx.fillStyle = grad;
-          ctx.fillRect(x, y, p.width, len);
+          ctx.globalAlpha = a;
+          ctx.drawImage(fadeStrip(ink, 'line', [[0, 0], [0.5, 1], [1, 0]]), x, y, p.width, len);
+          ctx.globalAlpha = 1;
         }
       }
 
@@ -568,12 +673,10 @@ export function StageCanvas({
               : i % 3 === 0
                 ? '135,205,255'
                 : '185,220,255';
-          const grad = ctx.createLinearGradient(0, h, 0, h - sh);
-          grad.addColorStop(0, `rgba(${col},${(0.32 * specStrength * n).toFixed(3)})`);
-          grad.addColorStop(1, `rgba(${col},0)`);
-          ctx.fillStyle = grad;
-          ctx.fillRect(sx, h - sh, redMode ? 1.8 : 1.5, sh);
+          ctx.globalAlpha = clamp(0.32 * specStrength * n, 0, 1);
+          ctx.drawImage(fadeStrip(col, 'spec', [[0, 0], [1, 1]]), sx, h - sh, redMode ? 1.8 : 1.5, sh);
         }
+        ctx.globalAlpha = 1;
       }
       ctx.restore();
     };
@@ -650,9 +753,13 @@ export function StageCanvas({
      * (dense ragged band right above the digit, sparse long hairlines further up).
      * Works in device pixels on `smearCanvas`.
      */
+    let brightKey = '';
     const paintBrightSource = (text: string, redMode: boolean) => {
       if (!brightCtx) return false;
-      const { originY, dh, slots } = layout;
+      const { originX, originY, dh, slots } = layout;
+      const key = `${text}${redMode}${originX},${originY},${dh},${brightCanvas.width}x${brightCanvas.height}`;
+      if (key === brightKey) return true;
+      brightKey = key;
       const s = dh / GLYPH_H;
       brightCtx.setTransform(1, 0, 0, 1, 0, 0);
       brightCtx.clearRect(0, 0, brightCanvas.width, brightCanvas.height);
@@ -717,15 +824,24 @@ export function StageCanvas({
       return entry;
     };
 
+    /** Device-pixel rectangle holding the timer, its glow and everything that floats off it. */
+    const timerBand = () => {
+      const { originX, originY, totalW, dh } = layout;
+      const x = Math.max(0, Math.floor((originX - dh * 1.2) * dpr));
+      const y = Math.max(0, Math.floor((originY - dh * 2.7) * dpr));
+      const right = Math.min(glyphCanvas.width, Math.ceil((originX + totalW + dh * 1.2) * dpr));
+      const bottom = Math.min(glyphCanvas.height, Math.ceil((originY + dh * 2.1) * dpr));
+      return { x, y, w: Math.max(1, right - x), h: Math.max(1, bottom - y) };
+    };
+
     const smearGlyphUpward = (now: number, dissolve: number, text: string, redMode: boolean) => {
       if (!smearCtx || !paintBrightSource(text, redMode)) return false;
       const { originY, dh, slots } = layout;
-      const sw = smearCanvas.width;
-      const sh = smearCanvas.height;
+      const area = timerBand();
       smearCtx.setTransform(1, 0, 0, 1, 0, 0);
       smearCtx.globalCompositeOperation = 'source-over';
       smearCtx.globalAlpha = 1;
-      smearCtx.clearRect(0, 0, sw, sh);
+      smearCtx.clearRect(area.x, area.y, area.w, area.h);
 
       const top = originY * dpr;
       const digitH = dh * dpr;
@@ -735,8 +851,6 @@ export function StageCanvas({
       const meltMax = digitH * (0.1 + dissolve * 0.1);
       const fiberSrcH = Math.max(2, Math.round(digitH * 0.12));
       const t = now * 0.001;
-      const rise = digitH * (0.55 + dissolve * 0.55);
-      const lineRise = digitH * (0.8 + dissolve * 0.9);
       const slow = Math.floor(now / 140);
       const fast = Math.floor(now / 55);
 
@@ -786,23 +900,9 @@ export function StageCanvas({
           // only about one column in three trails a fibre, so the pieces stay readable
           if (base > 0.66) {
             let len = band * (0.2 + 0.8 * jitter);
-            if (base > 0.9) len += maxLen * (0.5 + 0.5 * jitter);
-            smearCtx.globalAlpha = 0.35 + 0.35 * hash(c * 5.3 + fast * 0.29);
+            if (base > 0.9) len += maxLen * (0.45 + 0.55 * jitter);
+            smearCtx.globalAlpha = 0.32 + 0.32 * hash(c * 5.3 + fast * 0.29);
             smearCtx.drawImage(brightCanvas, x, colTop, 1, srcRows, x, frayTop - len, 1, len);
-          }
-
-          // (c) rising lines: born welded to the top of this same column, then they let go and
-          //     float straight up. Same pixels, same width, same fade as the rest of the melt.
-          if (hash(c * 9.13 + sIdx * 41.7) > 0.8) {
-            const seed = sIdx * 57.3 + c * 3.19;
-            const clock = t * (0.28 + 0.34 * hash(seed)) + hash(seed + 4.4);
-            const age = clock % 1;
-            const life = Math.floor(clock);
-            const grow = Math.min(1, 0.35 + age * 3);
-            const len = digitH * (0.18 + 0.5 * hash(seed + life * 2.7)) * grow * (1 - age * 0.45);
-            const bottom = frayTop - lineRise * Math.pow(age, 1.7);
-            smearCtx.globalAlpha = 0.85 * Math.pow(1 - age, 0.8);
-            smearCtx.drawImage(brightCanvas, x, colTop, 1, srcRows, x, bottom - len, 1, len);
           }
 
           // 2) ...and removed from the digit itself (it has become the streak)
@@ -812,11 +912,13 @@ export function StageCanvas({
           }
         }
       }
-      // Pieces that break off: each one is born inside the melting top of a real column,
-      // leaves a hole there, then drifts up while shrinking. Stateless: age comes from `now`.
-      const unit = Math.max(1.5, digitH * 0.034);
-      const perSlot = Math.round(34 + dissolve * 40);
-      const ink = redMode ? '255,150,132' : '244,248,255';
+      // Dissolve proper: the upper part of every digit is a grid of grains. A grain that lets go
+      // leaves its hole in the digit, and that same grain lifts off, speeds up, thins into a
+      // thread and fades. Stateless: each grain's age comes from `now`.
+      const grain = Math.max(2, Math.round(digitH * 0.028));
+      const zone = digitH * (0.2 + dissolve * 0.16);
+      const ink = redMode ? '255,168,150' : '244,248,255';
+      smearCtx.fillStyle = `rgb(${ink})`;
 
       for (let sIdx = 0; sIdx < slots.length; sIdx++) {
         const slot = slots[sIdx];
@@ -824,34 +926,47 @@ export function StageCanvas({
         const prof = columnTops(text[sIdx]);
         if (!prof) continue;
         const x0 = Math.floor(slot.x * dpr);
-        for (let i = 0; i < perSlot; i++) {
-          const seed = sIdx * 101.7 + i * 7.31;
-          const clock = t * (0.35 + 0.4 * hash(seed + 1.1)) + hash(seed + 2.2);
-          const age = clock % 1;
-          const life = Math.floor(clock);
-          // pick a lit column for this life; try a few times for narrow digits like 1
-          let c = -1;
-          for (let k = 0; k < 6 && c < 0; k++) {
-            const probe = Math.floor(hash(seed + life * 3.7 + k * 11.9) * prof.tops.length);
-            const top0 = prof.tops[probe] ?? -1;
-            if (top0 >= 0 && top0 <= digitH * 0.3) c = probe;
-          }
-          if (c < 0) continue;
-          const bx = x0 + c;
-          const by = top + prof.tops[c] + meltMax * 1.6 * hash(seed + life * 5.1);
-          const size = unit * (0.6 + hash(seed + life) * 1.1);
+        for (let c = 0, gx = 0; c < prof.tops.length; c += grain, gx++) {
+          const ct = prof.tops[c] ?? -1;
+          if (ct < 0 || ct > digitH * 0.3) continue;
+          const depthMax = Math.min(zone, prof.runs[c]);
+          for (let d = 0, gy = 0; d < depthMax; d += grain, gy++) {
+            const seed = sIdx * 913.1 + gx * 37.7 + gy * 5.9;
+            const clock = t * (0.42 + 0.3 * hash(seed)) + hash(seed + 7.7);
+            const life = Math.floor(clock);
+            const age = clock - life;
+            const near = 1 - d / zone; // grains at the very top let go most often
+            if (hash(seed + life * 13.3) > Math.pow(near, 1.35) * (0.68 + dissolve * 0.3)) continue;
 
-          if (glyphCtx && age < 0.3) {
-            glyphCtx.globalAlpha = 1;
-            glyphCtx.fillRect(bx - size / 2, by - size / 2, size, size);
-          }
+            const ox = x0 + c;
+            const oy = top + ct + d;
+            if (glyphCtx) {
+              // the hole heals only after the grain is long gone
+              glyphCtx.globalAlpha = age < 0.7 ? 1 : (1 - age) / 0.3;
+              glyphCtx.fillRect(ox, oy, grain, grain);
+            }
 
-          const lift = rise * Math.pow(age, 1.35);
-          const sway = Math.sin(age * 5 + seed) * unit * 1.2 * age;
-          const sz = size * (1 - age * 0.65);
-          smearCtx.globalAlpha = 1;
-          smearCtx.fillStyle = `rgba(${ink},${Math.pow(1 - age, 1.1).toFixed(3)})`;
-          smearCtx.fillRect(bx - sz / 2 + sway, by - lift - sz / 2, sz, sz * (1 + age * 1.4));
+            const speed = 0.65 + 0.7 * hash(seed + life * 3.1);
+            const lift = digitH * (0.25 * age + (1.25 + dissolve * 0.9) * age * age) * speed;
+            const drift = Math.sin(age * 4 + seed) * grain * 1.4 * age;
+            const gw = Math.max(1, grain * (1 - age * 0.7));
+            const gh = grain * (1 + age * 1.5);
+            const fadeOut = Math.pow(1 - age, 0.95);
+            const gxPos = ox + drift + (grain - gw) / 2;
+            smearCtx.globalAlpha = fadeOut;
+            smearCtx.fillRect(gxPos, oy - lift, gw, gh);
+            // about one grain in two drags a long thread; it can never reach below its own hole
+            const long = hash(seed + life * 8.9);
+            if (long > 0.5) {
+              const tail = Math.min(lift, digitH * (0.35 + 1.1 * (long - 0.5)));
+              const thin = Math.max(1, gw * 0.55);
+              const tx = gxPos + (gw - thin) / 2;
+              smearCtx.globalAlpha = fadeOut * 0.55;
+              smearCtx.fillRect(tx, oy - lift + gh, thin, tail * 0.5);
+              smearCtx.globalAlpha = fadeOut * 0.25;
+              smearCtx.fillRect(tx, oy - lift + gh + tail * 0.5, thin, tail * 0.5);
+            }
+          }
         }
       }
       if (glyphCtx) glyphCtx.restore();
@@ -866,9 +981,15 @@ export function StageCanvas({
       fade.addColorStop(0.65, 'rgba(0,0,0,0.45)');
       fade.addColorStop(1, 'rgba(0,0,0,0)');
       smearCtx.fillStyle = fade;
-      // NB: destination-in also clears pixels OUTSIDE the filled rect, so fill the whole canvas;
-      // below `top` the gradient clamps to its first stop (alpha 1) and keeps the fray intact.
-      smearCtx.fillRect(0, 0, sw, sh);
+      // NB: destination-in also clears pixels OUTSIDE the filled rect, so fill the whole band
+      // (clipped, so the rest of the canvas is never touched); below `top` the gradient clamps
+      // to its first stop (alpha 1) and keeps the fray intact.
+      smearCtx.save();
+      smearCtx.beginPath();
+      smearCtx.rect(area.x, area.y, area.w, area.h);
+      smearCtx.clip();
+      smearCtx.fillRect(area.x, area.y, area.w, area.h);
+      smearCtx.restore();
 
       smearCtx.globalCompositeOperation = 'source-over';
       return true;
@@ -884,7 +1005,7 @@ export function StageCanvas({
       erodeDigits = true,
     ) => {
       if (displayText.length !== prevText.length || layout.slots.length !== displayText.length) {
-        layout = computeLayout(w, h, displayText);
+        layout = computeLayout(w, h, displayText, dpr);
         transitions = new Array(displayText.length).fill(null);
         prevText = displayText;
       }
@@ -970,8 +1091,9 @@ export function StageCanvas({
       );
       const drawTarget = useLayer && glyphCtx ? glyphCtx : ctx;
       if (useLayer && glyphCtx) {
+        const area = timerBand();
         glyphCtx.setTransform(1, 0, 0, 1, 0, 0);
-        glyphCtx.clearRect(0, 0, glyphCanvas.width, glyphCanvas.height);
+        glyphCtx.clearRect(area.x, area.y, area.w, area.h);
         glyphCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
       }
 
@@ -1003,13 +1125,16 @@ export function StageCanvas({
       if (useLayer && glyphCtx) {
         const nowMs = performance.now();
         const hasSmear = smearGlyphUpward(nowMs, dissolve, displayText, redMode);
-        ctx.drawImage(glyphCanvas, 0, 0, w, h);
+        const area = timerBand();
+        const blit = (src: HTMLCanvasElement) =>
+          ctx.drawImage(src, area.x, area.y, area.w, area.h, area.x / dpr, area.y / dpr, area.w / dpr, area.h / dpr);
+        blit(glyphCanvas);
         // melted part of the digits (same pixels, same brightness -> no seam)
         // additive so only the lit pixels melt; the glyph's dark backing plate adds nothing
         if (hasSmear) {
           ctx.save();
           ctx.globalCompositeOperation = 'lighter';
-          ctx.drawImage(smearCanvas, 0, 0, w, h);
+          blit(smearCanvas);
           ctx.restore();
         }
       }
@@ -1172,14 +1297,14 @@ export function StageCanvas({
         ctx.strokeStyle = `rgba(${ink},${ringAlpha.toFixed(3)})`;
         ctx.lineWidth = (1.8 + (1 - p) * 4.8) * (0.65 + 0.35 * intensity);
         ctx.shadowColor = redMode ? 'rgba(255,68,54,0.85)' : 'rgba(200,225,255,0.85)';
-        ctx.shadowBlur = 18;
+        ctx.shadowBlur = LOW_POWER ? 0 : 18;
         ctx.beginPath();
         ctx.arc(cx, cy, ringRadius, 0, Math.PI * 2);
         ctx.stroke();
 
         // Subtle trailing echo ring for layered expansion
         if (p > 0.08) {
-          ctx.shadowBlur = 8;
+          ctx.shadowBlur = LOW_POWER ? 0 : 8;
           ctx.lineWidth = 1.2;
           ctx.strokeStyle = `rgba(${ink},${(ringAlpha * 0.42).toFixed(3)})`;
           ctx.beginPath();
@@ -1197,16 +1322,31 @@ export function StageCanvas({
     let last = performance.now();
 
     const frame = (now: number) => {
+      // phones: 30 frames a second is plenty and halves the work (and the heat)
+      if (LOW_POWER && now - last < 1000 / 30 - 3) {
+        raf = requestAnimationFrame(frame);
+        return;
+      }
       const dt = Math.min(0.05, (now - last) / 1000);
       last = now;
 
       // camera: follows the pointer, with a slow idle sway so depth is visible without a mouse
-      const swayX = reducedRef.current ? 0 : Math.sin(now * 0.00023) * 0.45 + pointerX * 0.75;
-      const swayY = reducedRef.current ? 0 : Math.cos(now * 0.00019) * 0.3 + pointerY * 0.6;
+      // with a gyroscope the phone's tilt leads and the idle sway only breathes
+      const idle = tilt.active ? 0.25 : 1;
+      const lookX = tilt.active ? tilt.x * 1.5 : pointerX * 0.75;
+      const lookY = tilt.active ? tilt.y * 1.2 : pointerY * 0.6;
+      const swayX = reducedRef.current ? 0 : Math.sin(now * 0.00023) * 0.45 * idle + lookX;
+      const swayY = reducedRef.current ? 0 : Math.cos(now * 0.00019) * 0.3 * idle + lookY;
       camX += (swayX - camX) * Math.min(1, dt * 2.5);
       camY += (swayY - camY) * Math.min(1, dt * 2.5);
-      stageEl?.style.setProperty('--px', camX.toFixed(3));
-      stageEl?.style.setProperty('--py', camY.toFixed(3));
+      // every write restyles the whole stage, so phones skip changes too small to see
+      const step = LOW_POWER ? 0.02 : 0.001;
+      if (Math.abs(camX - shownX) > step || Math.abs(camY - shownY) > step) {
+        shownX = camX;
+        shownY = camY;
+        stageEl?.style.setProperty('--px', camX.toFixed(3));
+        stageEl?.style.setProperty('--py', camY.toFixed(3));
+      }
 
       const remaining = remainingMs();
       const zero = remaining <= 0;
@@ -1486,6 +1626,7 @@ export function StageCanvas({
       document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('keydown', onKey);
       window.removeEventListener('pointermove', onPointer);
+      stopGyro();
     };
   }, []);
 
