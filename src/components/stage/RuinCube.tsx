@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react';
+import { LOW_POWER, tilt } from '../../lib/motion';
 
 type P = [number, number];
 
@@ -35,10 +36,28 @@ const SOCKET: P[] = Array.from({ length: 40 }, (_, i) => {
   return [Math.cos(a) * 192, 8 + Math.sin(a) * 192];
 });
 
+/**
+ * The canvas is much larger than the resting relic (see .emblem-cube-canvas): perspective, the
+ * break-apart push, gyro lean and flying grains all need room, or they get visibly cut off.
+ * These three mirror the CSS, in multiples of the .emblem-cube-wrap width.
+ */
+const WIDE = 1.8;
+const ABOVE = 1.35;
+const BELOW = 0.95;
+const TALL = (ABOVE + BELOW) / WIDE;
+/** Seconds after zero until the relic is fully breaking apart. */
+const BREAK_SEC = 6;
+
+/** Cheap deterministic noise in 0..1. */
+const noise = (n: number) => {
+  const v = Math.sin(n * 127.1 + 11.7) * 43758.5453;
+  return v - Math.floor(v);
+};
+
 const SPIN_SEC = 26;
 const TILT = 0.2;
 const FOCAL = 1500;
-const FRAME_MS = 1000 / 30;
+const FRAME_MS = 1000 / (LOW_POWER ? 20 : 30);
 
 /**
  * Fake-3D relic: the rotation maths runs here and the result is painted as flat polygons
@@ -56,6 +75,70 @@ export function RuinCube({ zero = false }: { zero?: boolean }) {
     const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     let raf = 0;
     let last = 0;
+    let zeroAt = 0;
+    // snapshot of the solid relic; grains are cut out of it
+    const copy = document.createElement('canvas');
+    const copyCtx = copy.getContext('2d');
+    // vertical grille, built once and stamped with a single fill
+    const stripe = document.createElement('canvas');
+    stripe.width = 3;
+    stripe.height = 1;
+    const stripeCtx = stripe.getContext('2d');
+    if (stripeCtx) {
+      stripeCtx.fillStyle = 'rgba(0,0,0,0.6)';
+      stripeCtx.fillRect(0, 0, 1, 1);
+    }
+    const grille = ctx.createPattern(stripe, 'repeat');
+    let leanX = 0;
+    let leanY = 0;
+
+    /** After zero: grains leave holes in the relic, rise, thin out and fade (same idea as the digits). */
+    const disintegrate = (
+      now: number,
+      stage: number,
+      box: { left: number; top: number; right: number; bottom: number },
+      amount: number,
+    ) => {
+      if (!copyCtx) return;
+      if (copy.width !== canvas.width || copy.height !== canvas.height) {
+        copy.width = canvas.width;
+        copy.height = canvas.height;
+      }
+      copyCtx.clearRect(0, 0, copy.width, copy.height);
+      copyCtx.drawImage(canvas, 0, 0);
+
+      const cell = LOW_POWER ? Math.max(5, Math.round(stage / 60)) : Math.max(4, Math.round(stage / 86));
+      // the grid is anchored to the canvas, so cells don't swim while the relic turns
+      const left = Math.floor(box.left / cell);
+      const first = Math.floor(box.top / cell);
+      const height = Math.max(1, box.bottom - box.top);
+      const flights: [number, number, number, number][] = [];
+      for (let gy = first; gy * cell < box.bottom; gy++) {
+        const y = gy * cell;
+        // 1 at the crown of the relic, 0 at its foot
+        const near = Math.max(0, Math.min(1, 1 - (y - box.top) / height));
+        const chance = amount * (0.04 + 0.7 * near * near);
+        for (let gx = left; gx * cell < box.right; gx++) {
+          const x = gx * cell;
+          const seed = gx * 17.31 + gy * 91.7;
+          const clock = (now / 1000) * (0.22 + 0.22 * noise(seed)) + noise(seed + 3.3);
+          const life = Math.floor(clock);
+          if (noise(seed + life * 5.7) > chance) continue;
+          const age = clock - life;
+          ctx.clearRect(x, y, cell, cell);
+          flights.push([x, y, age, seed]);
+        }
+      }
+      // draw the flying grains only after every hole is cut, so no hole erases a grain
+      for (const [x, y, age, seed] of flights) {
+        const lift = stage * (0.06 * age + 0.4 * age * age) * (0.6 + 0.8 * noise(seed + 9.1));
+        const w = cell * (1 - age * 0.65);
+        const h = cell * (1 + age * 5);
+        ctx.globalAlpha = Math.pow(1 - age, 1.1);
+        ctx.drawImage(copy, x, y, cell, cell, x + Math.sin(age * 4 + seed) * cell * age, y - lift, w, h);
+      }
+      ctx.globalAlpha = 1;
+    };
 
     const draw = (now: number) => {
       raf = requestAnimationFrame(draw);
@@ -64,15 +147,28 @@ export function RuinCube({ zero = false }: { zero?: boolean }) {
 
       // 1 device pixel per CSS pixel is plenty behind the grille
       const size = Math.max(1, canvas.clientWidth);
-      if (canvas.width !== size) canvas.width = canvas.height = size;
-      const unit = (size / 1.16) * (0.51 / 440);
-      const angle = reduced ? 0 : (now / 1000 / SPIN_SEC) * Math.PI * 2;
+      const tall = Math.round(size * TALL);
+      if (canvas.width !== size || canvas.height !== tall) {
+        canvas.width = size;
+        canvas.height = tall;
+      }
+      // the relic stays centred on the stage, which sits low in this oversized canvas
+      const stage = size / WIDE;
+      const cy = stage * ABOVE;
+      const unit = stage * (0.51 / 440);
+      // tilting the phone turns the relic a little, on top of its own spin
+      leanX += (tilt.x - leanX) * 0.12;
+      leanY += (tilt.y - leanY) * 0.12;
+      const angle = reduced ? 0 : (now / 1000 / SPIN_SEC) * Math.PI * 2 + leanX * 0.6;
       const cos = Math.cos(angle);
       const sin = Math.sin(angle);
-      const ct = Math.cos(TILT);
-      const st = Math.sin(TILT);
+      const ct = Math.cos(TILT + leanY * 0.18);
+      const st = Math.sin(TILT + leanY * 0.18);
       const red = zeroRef.current;
       const ink = red ? '255,128,112' : '218,224,242';
+      if (!red) zeroAt = 0;
+      else if (!zeroAt) zeroAt = now;
+      const broken = red && !reduced ? Math.min(1, (now - zeroAt) / 1000 / BREAK_SEC) : 0;
 
       // spin around the vertical axis, tilt slightly, then apply perspective
       const project = (x: number, y: number, z: number): [number, number, number] => {
@@ -81,7 +177,7 @@ export function RuinCube({ zero = false }: { zero?: boolean }) {
         const ry = y * ct - rz * st;
         const depth = y * st + rz * ct;
         const k = (FOCAL / (FOCAL - depth)) * unit;
-        return [size / 2 + rx * k, size / 2 + ry * k, depth];
+        return [size / 2 + rx * k, cy + ry * k, depth];
       };
 
       const trace = (pts: [number, number, number][], close = true) => {
@@ -94,7 +190,13 @@ export function RuinCube({ zero = false }: { zero?: boolean }) {
       const addFace = (pts: [number, number, number][], light: number) =>
         faces.push({ pts, light, z: pts.reduce((sum, p) => sum + p[2], 0) / pts.length });
 
-      for (const { depth, outline } of PRISMS) {
+      for (const [index, prism] of PRISMS.entries()) {
+        const { depth } = prism;
+        // after zero the blocks pull apart from the centre and bob out of step
+        const mx = prism.outline.reduce((sum, p) => sum + p[0], 0) / prism.outline.length;
+        const my = prism.outline.reduce((sum, p) => sum + p[1], 0) / prism.outline.length;
+        const push = broken * (0.16 + 0.04 * Math.sin(now / 900 + index * 1.9));
+        const outline: P[] = prism.outline.map(([x, y]) => [x + mx * push, y + my * push]);
         addFace(outline.map(([x, y]) => project(x, y, depth)), 0.12 + 0.26 * Math.max(0, cos));
         addFace(outline.map(([x, y]) => project(x, y, -depth)), 0.12 + 0.26 * Math.max(0, -cos));
         outline.forEach(([x1, y1], i) => {
@@ -111,7 +213,7 @@ export function RuinCube({ zero = false }: { zero?: boolean }) {
         });
       }
 
-      ctx.clearRect(0, 0, size, size);
+      ctx.clearRect(0, 0, size, tall);
       ctx.lineJoin = 'round';
       faces.sort((a, b) => a.z - b.z); // painter's algorithm: far faces first
       ctx.lineWidth = 1;
@@ -144,19 +246,34 @@ export function RuinCube({ zero = false }: { zero?: boolean }) {
 
       // core glow and the vertical light line stay upright in screen space
       const mid = size / 2;
-      const glow = ctx.createRadialGradient(mid, mid, 0, mid, mid, 140 * unit);
+      const glow = ctx.createRadialGradient(mid, cy, 0, mid, cy, 140 * unit);
       const core = red ? '255,106,88' : '255,255,255';
       glow.addColorStop(0, `rgba(${core},0.75)`);
       glow.addColorStop(1, `rgba(${core},0)`);
       ctx.fillStyle = glow;
-      ctx.fillRect(0, 0, size, size);
+      ctx.fillRect(mid - 140 * unit, cy - 140 * unit, 280 * unit, 280 * unit);
       ctx.fillStyle = `rgba(${core},0.28)`;
-      ctx.fillRect(mid - 1, mid - 410 * unit, 2, 840 * unit);
+      ctx.fillRect(mid - 1, cy - 410 * unit, 2, 840 * unit);
+
+      if (broken > 0) {
+        const box = { left: size, top: tall, right: 0, bottom: 0 };
+        for (const face of faces) {
+          for (const [x, y] of face.pts) {
+            box.left = Math.min(box.left, x);
+            box.right = Math.max(box.right, x);
+            box.top = Math.min(box.top, y);
+            box.bottom = Math.max(box.bottom, y);
+          }
+        }
+        disintegrate(now, stage, box, broken);
+      }
 
       // fine vertical grille cut out of the relic only
       ctx.globalCompositeOperation = 'destination-out';
-      ctx.fillStyle = 'rgba(0,0,0,0.6)';
-      for (let x = 0; x < size; x += 3) ctx.fillRect(x, 0, 1, size);
+      if (grille) {
+        ctx.fillStyle = grille;
+        ctx.fillRect(0, 0, size, tall);
+      }
       ctx.globalCompositeOperation = 'source-over';
     };
 
