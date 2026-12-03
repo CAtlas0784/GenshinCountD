@@ -47,21 +47,6 @@ export interface SlotTransition {
   seed: number;
 }
 
-export interface VerticalStrand {
-  x: number;
-  y: number;
-  vx: number;
-  vy: number;
-  len: number;
-  width: number;
-  life: number;
-  max: number;
-  alpha: number;
-  dashed: boolean;
-  seed: number;
-  shard?: boolean;
-}
-
 export interface AmbientPillar {
   x: number;
   y: number;

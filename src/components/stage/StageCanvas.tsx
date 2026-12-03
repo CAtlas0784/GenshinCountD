@@ -9,7 +9,6 @@ import {
   type RevealState,
   type ScreenGlitch,
   type SlotTransition,
-  type VerticalStrand,
   type ZoomPunchStyle,
   buildDotMatrixPattern,
   buildHalftoneMask,
@@ -91,13 +90,6 @@ function computeLayout(w: number, h: number, text: string): Layout {
   };
 }
 
-interface TopPoint {
-  slotIdx: number;
-  relX: number;
-  relY: number;
-  strength: number;
-}
-
 export function StageCanvas({
   reduced,
   revealed = true,
@@ -154,10 +146,7 @@ export function StageCanvas({
     const halftoneMask = buildHalftoneMask(256);
 
     let pillars: AmbientPillar[] = [];
-    let strands: VerticalStrand[] = [];
     let transitions: (SlotTransition | null)[] = [];
-    let topEdgeCache: TopPoint[][] = [];
-    let spawnAcc = 0;
 
     let prevText = '';
     let lastSecond = -1;
@@ -195,34 +184,6 @@ export function StageCanvas({
       const zeroSec = Math.max(1.5, Math.min(SWEEP.intervalSec, SWEEP.zeroIntervalSec));
       const sec = zero ? zeroSec : SWEEP.intervalSec - (SWEEP.intervalSec - zeroSec) * tension;
       return sec * 1000;
-    };
-
-    const buildTopAnchorsForText = (text: string) => {
-      topEdgeCache = [];
-      const s = layout.dh / GLYPH_H;
-      for (let i = 0; i < text.length; i++) {
-        const ch = text[i];
-        const pts: TopPoint[] = [];
-        if (ch !== ':') {
-          const lit = litSegments(ch);
-          for (const seg of lit) {
-            const poly = SEGMENT_POLYGONS[seg];
-            const isTop = seg === 'a' || seg === 'f' || seg === 'b' || seg === 'g';
-            if (!isTop) continue;
-            const minY = Math.min(...poly.map((p) => p[1]));
-            const maxX = Math.max(...poly.map((p) => p[0]));
-            const minX = Math.min(...poly.map((p) => p[0]));
-            const weight = seg === 'a' || seg === 'f' || seg === 'b' ? 1 : 0.45;
-            const steps = seg === 'a' || seg === 'g' ? 14 : 6;
-            for (let k = 0; k <= steps; k++) {
-              const rx = (minX + ((maxX - minX) * k) / steps) * s;
-              const ry = (minY + (seg === 'f' || seg === 'b' ? (k % 3) * 2.5 : 1.5)) * s;
-              pts.push({ slotIdx: i, relX: rx, relY: ry, strength: weight });
-            }
-          }
-        }
-        topEdgeCache.push(pts);
-      }
     };
 
     const seedPillars = () => {
@@ -264,8 +225,6 @@ export function StageCanvas({
       const rect = canvas.getBoundingClientRect();
       const nextW = Math.max(1, Math.round(rect.width || window.innerWidth));
       const nextH = Math.max(1, Math.round(rect.height || window.innerHeight));
-      const prevW = w || nextW;
-      const prevH = h || nextH;
       w = nextW;
       h = nextH;
       // phones (touch pointer) render at 1x: far fewer pixels and dissolve columns per frame
@@ -284,18 +243,7 @@ export function StageCanvas({
 
       const activeText = prevText || '00:00:00:00';
       layout = computeLayout(w, h, activeText);
-      // Immediately rebuild top-edge anchors so fullscreen/resize never drops vertical dissolve
-      buildTopAnchorsForText(activeText);
 
-      // Re-center existing strands when viewport switches (e.g. entering fullscreen)
-      if (prevW !== w || prevH !== h) {
-        const dx = (w - prevW) * 0.5;
-        const dy = (h - prevH) * 0.5;
-        for (const st of strands) {
-          st.x += dx;
-          st.y += dy;
-        }
-      }
       if (pillars.length === 0) seedPillars();
     };
 
@@ -437,122 +385,6 @@ export function StageCanvas({
       target.restore();
       target.shadowBlur = 0;
       target.globalAlpha = 1;
-    };
-
-    /* ------------------------------------------- vertical dissolve & bleed */
-
-    const spawnStrand = (dissolve: number, slotIdx?: number, highEnergy = false) => {
-      const slotIndices =
-        slotIdx !== undefined
-          ? [slotIdx]
-          : topEdgeCache
-              .map((arr, idx) => (arr.length > 0 ? idx : -1))
-              .filter((idx) => idx >= 0);
-      if (slotIndices.length === 0) return;
-
-      const idx = slotIndices[(Math.random() * slotIndices.length) | 0];
-      const anchors = topEdgeCache[idx];
-      const slot = layout.slots[idx];
-      if (!slot || !anchors || anchors.length === 0) return;
-
-      const pt = anchors[(Math.random() * anchors.length) | 0];
-      const isShard = Math.random() < (highEnergy ? 0.36 : 0.28 + dissolve * 0.14);
-      const max = isShard
-        ? 0.48 + Math.random() * (0.55 + dissolve * 0.55)
-        : (highEnergy ? 0.42 : 0.65) + Math.random() * (0.85 + dissolve * 0.75);
-      strands.push({
-        x: slot.x + pt.relX + (Math.random() - 0.5) * 3.5,
-        y:
-          layout.originY +
-          pt.relY +
-          (isShard ? Math.random() * layout.dh * 0.14 : (Math.random() - 0.5) * 4),
-        vx: (Math.random() - 0.5) * (isShard ? 6.5 : highEnergy ? 8 : 4.5),
-        vy:
-          -(isShard ? 28 + Math.random() * 68 : 38 + Math.random() * 105) *
-          (0.68 + dissolve * 0.78) *
-          (highEnergy ? 1.35 : 1),
-        len: isShard
-          ? (4 + Math.random() * 7) * (0.8 + dissolve * 0.7)
-          : (6 + Math.random() * 17) * (0.75 + dissolve * 0.85) * (highEnergy ? 1.4 : 1),
-        width: isShard
-          ? 1.6 + Math.random() * 2.2
-          : 0.8 + Math.random() * (highEnergy ? 1.25 : 0.9),
-        life: max,
-        max,
-        alpha: isShard
-          ? 0.72 + Math.random() * 0.25
-          : (0.34 + Math.random() * 0.52) * (0.68 + dissolve * 0.34),
-        dashed: !isShard && Math.random() < 0.58,
-        seed: Math.random() * 100,
-        shard: isShard,
-      });
-    };
-
-    const updateAndDrawStrands = (dt: number, dissolve: number, redMode: boolean, puff: boolean) => {
-      if (reducedRef.current) return;
-
-      // lines that leave the digits and float high up
-      const rate = redMode ? 220 : 26 + dissolve * 110;
-      spawnAcc += rate * dt;
-      if (puff) spawnAcc += redMode ? 22 : Math.round(7 + dissolve * 12);
-      while (spawnAcc >= 1 && strands.length < (redMode ? 1150 : 950)) {
-        spawnAcc -= 1;
-        spawnStrand(dissolve, undefined, redMode);
-      }
-      if (spawnAcc > 20) spawnAcc = 20;
-
-      const ink = redMode ? '255,120,96' : '232,244,255';
-      const hot = redMode ? '255,216,192' : '255,255,255';
-      ctx.save();
-      ctx.globalCompositeOperation = 'lighter';
-      for (let i = strands.length - 1; i >= 0; i--) {
-        const st = strands[i];
-        st.life -= dt;
-        if (st.life <= 0) {
-          strands.splice(i, 1);
-          continue;
-        }
-        st.vy -= (redMode ? 26 : 14) * dt;
-        st.x += st.vx * dt;
-        st.y += st.vy * dt;
-
-        if (!Number.isFinite(st.y) || !Number.isFinite(st.len) || st.len <= 0.1) {
-          strands.splice(i, 1);
-          continue;
-        }
-        const t = st.life / st.max;
-        const a = st.alpha * Math.pow(t, 0.72);
-        if (st.shard && !redMode) {
-          // Fine dust mote (the pixel smear already carries the digit's mass upward)
-          ctx.fillStyle = `rgba(${hot},${clamp(a * 0.8, 0, 1).toFixed(3)})`;
-          ctx.fillRect(st.x, st.y, 1.2, 1.2);
-        } else if (st.shard) {
-          // Detached glowing LED digit piece drifting upward into a fading vertical sliver
-          const headH = Math.min(4.2, Math.max(1.8, st.len * 0.42));
-          ctx.fillStyle = `rgba(${hot},${clamp(a, 0, 1).toFixed(3)})`;
-          ctx.fillRect(st.x, st.y, st.width, headH);
-          const grad = ctx.createLinearGradient(0, st.y, 0, st.y + st.len);
-          grad.addColorStop(0, `rgba(${ink},${(a * 0.78).toFixed(3)})`);
-          grad.addColorStop(1, `rgba(${ink},0)`);
-          ctx.fillStyle = grad;
-          ctx.fillRect(st.x + st.width * 0.2, st.y + headH, Math.max(0.8, st.width * 0.55), st.len);
-        } else if (st.dashed) {
-          const step = 3.5;
-          for (let d = 0; d < st.len; d += step) {
-            const segAlpha = a * (1 - d / st.len) * (0.5 + 0.5 * hash(d + st.seed));
-            ctx.fillStyle = `rgba(${d < 3 ? hot : ink},${segAlpha.toFixed(3)})`;
-            ctx.fillRect(st.x, st.y - d, st.width, 1.5);
-          }
-        } else {
-          const grad = ctx.createLinearGradient(0, st.y, 0, st.y - st.len);
-          grad.addColorStop(0, `rgba(${hot},${a.toFixed(3)})`);
-          grad.addColorStop(0.35, `rgba(${ink},${(a * 0.75).toFixed(3)})`);
-          grad.addColorStop(1, `rgba(${ink},0)`);
-          ctx.fillStyle = grad;
-          ctx.fillRect(st.x, st.y - st.len, st.width, st.len);
-        }
-      }
-      ctx.restore();
     };
 
     /* -------------------------------------------------------- ruler & pillars */
@@ -813,68 +645,10 @@ export function StageCanvas({
     };
 
     /**
-     * Erode upper digit segments on the isolated offscreen `glyphCanvas` using `destination-out`
-     * so digits visibly break into vertical strips and pixel dust without punching holes in the background.
-     */
-    const erodeTimerTopEdge = (
-      target: CanvasRenderingContext2D,
-      now: number,
-      dissolve: number,
-      redMode: boolean,
-    ) => {
-      const { originY, dh, slots } = layout;
-      if (slots.length === 0) return;
-
-      target.save();
-      target.globalCompositeOperation = 'destination-out';
-
-      const zoneH = dh * (0.16 + dissolve * 0.28);
-      const tickPhase = Math.floor(now * 0.018);
-
-      for (let sIdx = 0; sIdx < slots.length; sIdx++) {
-        const slot = slots[sIdx];
-        if (slot.isColon) continue;
-
-        const cols = Math.round(14 + dissolve * 26);
-        for (let c = 0; c < cols; c++) {
-          const rx = hash(c * 13.7 + sIdx * 29.3 + (c % 3 === 0 ? tickPhase * 0.37 : 0));
-          const rw = 1.2 + hash(c * 7.1 + sIdx) * (redMode ? 2.5 : 2.0);
-          const bx = slot.x - 2 + rx * (slot.w + 4);
-          const wave = 0.55 + 0.45 * Math.sin(now * 0.006 + c * 1.9 + sIdx * 2.3);
-          const biteH = zoneH * (0.35 + 0.65 * hash(c * 19.1 + tickPhase * 0.23)) * wave;
-          if (biteH < 2) continue;
-
-          const grad = target.createLinearGradient(0, originY - dh * 0.14, 0, originY + biteH);
-          const alpha = clamp((0.58 + dissolve * 0.4) * wave, 0, 0.96);
-          grad.addColorStop(0, `rgba(0,0,0,${alpha.toFixed(3)})`);
-          grad.addColorStop(0.55, `rgba(0,0,0,${(alpha * 0.68).toFixed(3)})`);
-          grad.addColorStop(1, 'rgba(0,0,0,0)');
-          target.fillStyle = grad;
-          target.fillRect(bx, originY - dh * 0.14, rw, dh * 0.14 + biteH);
-        }
-
-        const specks = Math.round(14 + dissolve * 34);
-        for (let p = 0; p < specks; p++) {
-          const px =
-            slot.x + hash(p * 11.3 + sIdx * 41.1 + (p % 2 ? tickPhase * 0.19 : 0)) * slot.w;
-          const fracY = Math.pow(hash(p * 23.7 + sIdx * 7.9), 1.4);
-          const py = originY - 2 + fracY * zoneH * 1.15;
-          const sw = 1.5 + hash(p * 5.3) * 2.5;
-          const sh = 1.5 + hash(p * 8.9) * 3.2;
-          target.globalAlpha = clamp((1 - fracY) * (0.48 + dissolve * 0.48), 0.12, 0.92);
-          target.fillStyle = '#000';
-          target.fillRect(px, py, sw, sh);
-        }
-      }
-
-      target.restore();
-    };
-
-    /**
      * Pixel-smear dissolve: every thin column of a digit's top edge is sampled from the real
      * glyph pixels and stretched upward, so the number itself melts into vertical streaks
      * (dense ragged band right above the digit, sparse long hairlines further up).
-     * Works in device pixels on `smearCanvas`; must run BEFORE `erodeTimerTopEdge`.
+     * Works in device pixels on `smearCanvas`.
      */
     const paintBrightSource = (text: string, redMode: boolean) => {
       if (!brightCtx) return false;
@@ -960,6 +734,9 @@ export function StageCanvas({
       // how deep the melt line cuts into the digit (it is the digit's own pixels that melt)
       const meltMax = digitH * (0.1 + dissolve * 0.1);
       const fiberSrcH = Math.max(2, Math.round(digitH * 0.12));
+      const t = now * 0.001;
+      const rise = digitH * (0.55 + dissolve * 0.55);
+      const lineRise = digitH * (0.8 + dissolve * 0.9);
       const slow = Math.floor(now / 140);
       const fast = Math.floor(now / 55);
 
@@ -1004,12 +781,28 @@ export function StageCanvas({
           smearCtx.drawImage(brightCanvas, x, srcY, 1, srcH, x, frayTop, 1, melt - frayTop);
 
           // (b) fibre: the topmost lit rows keep streaming up from the end of the fray
+          // never sample past the lit run, or the stretched strip would start with a hole
+          const srcRows = Math.max(1, Math.min(fiberSrcH, runs[c]));
           // only about one column in three trails a fibre, so the pieces stay readable
           if (base > 0.66) {
             let len = band * (0.2 + 0.8 * jitter);
             if (base > 0.9) len += maxLen * (0.5 + 0.5 * jitter);
             smearCtx.globalAlpha = 0.35 + 0.35 * hash(c * 5.3 + fast * 0.29);
-            smearCtx.drawImage(brightCanvas, x, colTop, 1, fiberSrcH, x, frayTop - len, 1, len);
+            smearCtx.drawImage(brightCanvas, x, colTop, 1, srcRows, x, frayTop - len, 1, len);
+          }
+
+          // (c) rising lines: born welded to the top of this same column, then they let go and
+          //     float straight up. Same pixels, same width, same fade as the rest of the melt.
+          if (hash(c * 9.13 + sIdx * 41.7) > 0.8) {
+            const seed = sIdx * 57.3 + c * 3.19;
+            const clock = t * (0.28 + 0.34 * hash(seed)) + hash(seed + 4.4);
+            const age = clock % 1;
+            const life = Math.floor(clock);
+            const grow = Math.min(1, 0.35 + age * 3);
+            const len = digitH * (0.18 + 0.5 * hash(seed + life * 2.7)) * grow * (1 - age * 0.45);
+            const bottom = frayTop - lineRise * Math.pow(age, 1.7);
+            smearCtx.globalAlpha = 0.85 * Math.pow(1 - age, 0.8);
+            smearCtx.drawImage(brightCanvas, x, colTop, 1, srcRows, x, bottom - len, 1, len);
           }
 
           // 2) ...and removed from the digit itself (it has become the streak)
@@ -1021,9 +814,7 @@ export function StageCanvas({
       }
       // Pieces that break off: each one is born inside the melting top of a real column,
       // leaves a hole there, then drifts up while shrinking. Stateless: age comes from `now`.
-      const t = now * 0.001;
       const unit = Math.max(1.5, digitH * 0.034);
-      const rise = digitH * (0.55 + dissolve * 0.55);
       const perSlot = Math.round(34 + dissolve * 40);
       const ink = redMode ? '255,150,132' : '244,248,255';
 
@@ -1069,7 +860,7 @@ export function StageCanvas({
       // so there is no seam between the remaining number and its melting part.
       smearCtx.globalAlpha = 1;
       smearCtx.globalCompositeOperation = 'destination-in';
-      const fade = smearCtx.createLinearGradient(0, top, 0, top - digitH * 1.5);
+      const fade = smearCtx.createLinearGradient(0, top, 0, top - digitH * 2.4);
       fade.addColorStop(0, 'rgba(0,0,0,1)');
       fade.addColorStop(0.3, 'rgba(0,0,0,0.8)');
       fade.addColorStop(0.65, 'rgba(0,0,0,0.45)');
@@ -1096,7 +887,6 @@ export function StageCanvas({
         layout = computeLayout(w, h, displayText);
         transitions = new Array(displayText.length).fill(null);
         prevText = displayText;
-        buildTopAnchorsForText(displayText);
       }
 
       if (!forceNoTransitions && displayText !== prevText) {
@@ -1132,8 +922,6 @@ export function StageCanvas({
             };
             if (useSlice && !reducedRef.current) {
               hasSlice = true;
-              const sparks = isDaySlot ? 16 : isHourSlot ? 12 : 10;
-              for (let k = 0; k < sparks; k++) spawnStrand(dissolve, i, true);
             }
           }
         }
@@ -1160,7 +948,6 @@ export function StageCanvas({
           lastDayStageId = curStage;
         }
         prevText = displayText;
-        buildTopAnchorsForText(displayText);
       }
 
       for (let i = 0; i < transitions.length; i++) {
@@ -1216,8 +1003,6 @@ export function StageCanvas({
       if (useLayer && glyphCtx) {
         const nowMs = performance.now();
         const hasSmear = smearGlyphUpward(nowMs, dissolve, displayText, redMode);
-        // The coarse block erosion fights the fine fibres; keep it only for Crimson Overdrive.
-        if (!hasSmear || redMode) erodeTimerTopEdge(glyphCtx, nowMs, dissolve, redMode);
         ctx.drawImage(glyphCanvas, 0, 0, w, h);
         // melted part of the digits (same pixels, same brightness -> no seam)
         // additive so only the lit pixels melt; the glyph's dark backing plate adds nothing
@@ -1455,13 +1240,11 @@ export function StageCanvas({
       if (isRevealed) wasPositive = !zero;
 
       const second = Math.floor(remaining / 1000);
-      let tick = false;
       if (TIME_SCALE > 1) {
         if (!isRevealed || justRevealed) {
           lastSecond = second;
           nextDemoTickAt = now + 450;
         } else if (now >= nextDemoTickAt) {
-          tick = true;
           lastSecond = second;
           colonPulse = 1;
           nextDemoTickAt = now + Math.max(210, 820 - tension * 610);
@@ -1473,7 +1256,6 @@ export function StageCanvas({
       } else if (!isRevealed || lastSecond === -1 || justRevealed) {
         lastSecond = second;
       } else if (second !== lastSecond) {
-        tick = true;
         lastSecond = second;
         colonPulse = 1;
         if (!climax.active && !reducedRef.current && !zero) {
@@ -1503,7 +1285,6 @@ export function StageCanvas({
         } else if (ce < 2.95) {
           drawRuler(now, false);
           drawTimer('00:00:00:00', dt, 0.96, false);
-          updateAndDrawStrands(dt, 0.96, false, tick);
         } else if (ce < 4.0) {
           if (climax.sfxPhase < 3) {
             climax.sfxPhase = 3;
@@ -1571,7 +1352,6 @@ export function StageCanvas({
 
       const displayText = zero ? '00:00:00:00' : formatTimer(remaining);
       drawTimer(displayText, dt, dissolve, zero);
-      updateAndDrawStrands(dt, dissolve, zero, tick);
 
       ctx.restore();
 
