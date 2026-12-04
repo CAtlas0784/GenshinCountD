@@ -2,7 +2,7 @@
  * Central configuration. Everything is overridable from the URL so the page can be
  * previewed at any point on the timeline:
  *
- *   ?at=2026-12-16T11:00:00%2B08:00   target date/time
+ *   ?at=2026-12-16T09:00:00%2B08:00   target date/time
  *   ?remaining=6h                     target = now + 6h (accepts 90s, 3d, 1h30m)
  *   ?demo=1                           compress the last 42 days into ~36s
  *   ?fx=0.8                           force the dissolve intensity (0..1)
@@ -13,7 +13,7 @@
 
 import { getEffectiveTargetMs, syncedNowMs } from './lib/clockSync.js';
 
-export const TARGET_ISO = '2026-12-16T11:00:00+08:00';
+export const TARGET_ISO = '2026-12-16T09:00:00+08:00';
 export const DEFAULT_TARGET_MS = Date.parse(TARGET_ISO);
 const DEFAULT_TARGET = DEFAULT_TARGET_MS;
 
@@ -221,7 +221,7 @@ export const SWEEP = {
 
 export const VERSION = '7.3';
 export const VERSION_LABEL = 'VERSION 7.3';
-export const RELEASE_LABEL = 'DEC 16 2026 · 11:00 (UTC+8)';
+export const RELEASE_LABEL = 'DEC 16 2026 · 09:00 (UTC+8)';
 export const TARGET_LABEL = 'DEC 16, 2026';
 
 /** Deployment URLs used for Open Graph social banner tags (`og:image` / `og:url`). */
