@@ -177,6 +177,7 @@ export const BGM_STAGES: BgmStageRule[] = [
  * preview EQ/Reverb/Speed, and click "Copy Config" to paste values right here!
  */
 export const BGM_TRACKS: Record<string, BgmTrackSettings> = {
+  "stage-1d/54. 她所眷爱的世界 The World She Loves.flac": { startSec: 3, endSec: 315.45, loopStartSec: 224.67, loopEndSec: 304.66, fadeInSec: 1.1, fadeOutSec: 1.3, reverb: 0.42, lowpassHz: 11000 },
   "stage-1d/Phase Shift.flac": { startSec: 1.11, endSec: 102.5, loopStartSec: 14.49, loopEndSec: 93, fadeInSec: 1, fadeOutSec: 1, reverb: 0.25, lowpassHz: 1500 },
   "stage-7d/Buffer Zone.flac": { startSec: 34.4, endSec: 82.85, loopStartSec: 34.4, fadeOutSec: 1.35, playbackRate: 0.86, reverb: 0.42, highpassHz: 40, lowpassHz: 11000 },
   "stage-7d/Passing the Torch.flac": { endSec: 121.95, fadeInSec: 1, fadeOutSec: 1, playbackRate: 0.8, reverb: 1, lowpassHz: 5000 },
