@@ -90,7 +90,62 @@ export function RuinCube({ zero = false }: { zero?: boolean }) {
     }
     const grille = ctx.createPattern(stripe, 'repeat');
     let leanX = 0;
-    let leanY = 0;
+    let leanY = 0;    /** Crystals released this frame: x, y, radius, age, seed. */
+    const crystals: [number, number, number, number, number][] = [];
+
+    /**
+     * One glassy ice crystal (PV 7.3, 2:51): an octahedron whose middle ridge slides across as it
+     * spins, so it reads as tumbling in 3D. Four facets in different blues, pale edges, and a
+     * rainbow rim on some.
+     */
+    const crystal = (x: number, y: number, r: number, spin: number, seed: number, a: number) => {
+      const ridge = Math.sin(spin) * r * 0.55;
+      const halfW = r * (0.62 + 0.18 * Math.cos(spin * 0.6));
+      const tip = r * 1.15;
+      const lean = Math.sin(spin * 0.4 + seed) * 0.6;
+      ctx.save();
+      ctx.translate(x, y);
+      ctx.rotate(lean);
+      const facets: [number, number, number, string, number][] = [
+        [-halfW, -tip, 1, '206,238,255', 0.72],
+        [halfW, -tip, 1, '126,196,250', 0.62],
+        [-halfW, tip * 0.9, 1, '96,160,235', 0.58],
+        [halfW, tip * 0.9, 1, '70,128,220', 0.6],
+      ];
+      for (const [side, end, , rgb, alpha] of facets) {
+        ctx.beginPath();
+        ctx.moveTo(0, end);
+        ctx.lineTo(side, 0);
+        ctx.lineTo(ridge, 0);
+        ctx.closePath();
+        ctx.fillStyle = `rgba(${rgb},${(alpha * a).toFixed(3)})`;
+        ctx.fill();
+      }
+      // the far side of the girdle shows through the glass
+      ctx.strokeStyle = `rgba(228,246,255,${(0.75 * a).toFixed(3)})`;
+      ctx.lineWidth = Math.max(1, r * 0.05);
+      ctx.beginPath();
+      ctx.moveTo(0, -tip);
+      ctx.lineTo(halfW, 0);
+      ctx.lineTo(0, tip * 0.9);
+      ctx.lineTo(-halfW, 0);
+      ctx.closePath();
+      ctx.moveTo(0, -tip);
+      ctx.lineTo(ridge, 0);
+      ctx.lineTo(0, tip * 0.9);
+      ctx.moveTo(-halfW, 0);
+      ctx.lineTo(halfW, 0);
+      ctx.stroke();
+      if (noise(seed + 8.8) < 0.4) {
+        const hue = (seed * 47 + spin * 40) % 360;
+        ctx.strokeStyle = `hsla(${hue.toFixed(0)},100%,80%,${(0.55 * a).toFixed(3)})`;
+        ctx.beginPath();
+        ctx.moveTo(0, -tip);
+        ctx.lineTo(-halfW, 0);
+        ctx.stroke();
+      }
+      ctx.restore();
+    };
 
     /** After zero: grains leave holes in the relic, rise, thin out and fade (same idea as the digits). */
     const disintegrate = (
@@ -132,6 +187,15 @@ export function RuinCube({ zero = false }: { zero?: boolean }) {
       // draw the flying grains only after every hole is cut, so no hole erases a grain
       for (const [x, y, age, seed] of flights) {
         const lift = stage * (0.06 * age + 0.4 * age * age) * (0.6 + 0.8 * noise(seed + 9.1));
+        // about a third of the grains turn into tumbling ice crystals (PV 7.3), the rest stay streaks
+        const kind = noise(seed + 2.2);
+        if (kind < 0.14) {
+          // a few large crystals and more small ones; drawn after the grille so they stay clear glass
+          const big = false;
+          const r = stage * (big ? 0.025 + 0.05 * noise(seed + 4.4) : 0.008 + 0.012 * noise(seed + 4.4));
+          crystals.push([x + cell / 2 + Math.sin(seed) * stage * 0.35 * age, y - lift * (big ? 0.6 : 0.8), r, age, seed]);
+          continue;
+        }
         const w = cell * (1 - age * 0.65);
         const h = cell * (1 + age * 5);
         ctx.globalAlpha = Math.pow(1 - age, 1.1);
@@ -167,8 +231,7 @@ export function RuinCube({ zero = false }: { zero?: boolean }) {
       const red = zeroRef.current;
       const ink = red ? '255,128,112' : '218,224,242';
       if (!red) zeroAt = 0;
-      else if (!zeroAt) zeroAt = now;
-      const broken = red && !reduced ? Math.min(1, (now - zeroAt) / 1000 / BREAK_SEC) : 0;
+      else if (!zeroAt) zeroAt = now;      const broken = red && !reduced ? Math.min(1, (now - zeroAt) / 1000 / BREAK_SEC) : 0;
 
       // spin around the vertical axis, tilt slightly, then apply perspective
       const project = (x: number, y: number, z: number): [number, number, number] => {
@@ -275,6 +338,29 @@ export function RuinCube({ zero = false }: { zero?: boolean }) {
         ctx.fillRect(0, 0, size, tall);
       }
       ctx.globalCompositeOperation = 'source-over';
+
+      // small crystals shed by the grains, then the swirling ring (PV 7.3, 2:51)
+      for (const [x, y, r, age, seed] of crystals) {
+        crystal(x, y, r, age * (3 + 3 * noise(seed + 6.1)) + seed, seed, Math.min(1, age * 6) * Math.pow(1 - age, 1.1));
+      }
+      if (broken > 0) {
+        const t = reduced ? 0 : now / 1000;
+        const count = LOW_POWER ? 14 : 26;
+        for (let i = 0; i < count; i++) {
+          // each crystal flies in from further out, staggered, and settles onto its orbit
+          const appear = Math.max(0, Math.min(1, (broken - noise(i * 6.6) * 0.5) / 0.22));
+          if (appear <= 0) continue;
+          const enter = 1 - Math.pow(1 - appear, 3);
+          const angle = noise(i * 3.1) * Math.PI * 2 + t * (0.3 + 0.18 * noise(i * 5.7)) - (1 - enter) * 1.6;
+          const rx = stage * (0.45 + 0.4 * noise(i * 1.9)) * (1 + (1 - enter) * 0.9);
+          const depth = Math.sin(angle);
+          const x = size / 2 + Math.cos(angle) * rx;
+          const y = cy - stage * (0.05 + 0.2 * noise(i * 8.3)) + depth * rx * 0.28;
+          const r = stage * (0.016 + 0.04 * noise(i * 4.2)) * (0.8 + 0.3 * depth) * (0.4 + 0.6 * enter);
+          crystal(x, y, r, t * (0.8 + noise(i * 2.2)) + i, i * 7.7, appear * (0.65 + 0.35 * depth));
+        }
+      }
+      crystals.length = 0;
     };
 
     raf = requestAnimationFrame(draw);

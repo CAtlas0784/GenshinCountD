@@ -163,6 +163,8 @@ export function StageCanvas({
     let screenGlitch: ScreenGlitch | null = null;
     const climax: ClimaxState = { active: false, elapsed: 0, done: false, sfxPhase: 0 };
     let lastChaosStep = -1;
+    /** When the climax cut back to the stage; the stage fades up from dark after it. */
+    let climaxEndAt = -1;
 
     let nextLightAt = 0;
     let nextHeavyAt = 0;
@@ -176,6 +178,9 @@ export function StageCanvas({
     let pointerY = 0;
     let camX = 0;
     let camY = 0;
+    /** This frame's music spectrum (null when muted) and a smoothed loudness, for the ruler. */
+    let musicBins: Uint8Array | null = null;
+    let musicLevel = 0;
     const stopGyro = reducedRef.current ? () => {} : startGyro();
     let shownX = 0;
     let shownY = 0;
@@ -235,6 +240,9 @@ export function StageCanvas({
       h = nextH;
       // phones (touch pointer) render at 1x: far fewer pixels and dissolve columns per frame
       dpr = LOW_POWER ? 1 : Math.min(2, window.devicePixelRatio || 1);
+      // big screens (4K): cap the backing store near 5 megapixels; past that the GPU pays for
+      // every full-screen clear, blit and glitch copy with little visible gain
+      dpr = Math.min(dpr, Math.sqrt(5_000_000 / (w * h)));
       canvas.width = Math.round(w * dpr);
       canvas.height = Math.round(h * dpr);
       snapshot.width = canvas.width;
@@ -287,12 +295,12 @@ export function StageCanvas({
       y: number,
       dh: number,
       width: number,
-      redMode: boolean,
       alpha: number,
       paint: (g: CanvasRenderingContext2D, ox: number, oy: number) => void,
     ) => {
       // only one size and one colour are ever kept, which bounds the cache
-      const size = `${dh}@${dpr}${redMode ? 'r' : 'w'}`;
+      // keyed by size only: white and red glyphs both stay, so zero needs no repaint
+      const size = `${dh}@${dpr}`;
       if (size !== spriteSize) {
         for (const k of sprites.keys()) if (k.startsWith('g:')) sprites.delete(k);
         spriteSize = size;
@@ -345,7 +353,7 @@ export function StageCanvas({
       }
       if (alpha <= 0.01) return;
       const key = `${ch}${redMode ? 'r' : 'w'}${dimSkeleton ? 'd' : ''}`;
-      blitGlyph(target, key, x, y, dh, dh * CELL.digit, redMode, alpha, (g, ox, oy) =>
+      blitGlyph(target, key, x, y, dh, dh * CELL.digit, alpha, (g, ox, oy) =>
         shadeDigit(g, ch, ox, oy, dh, redMode, 1, dimSkeleton, false),
       );
     };
@@ -458,7 +466,7 @@ export function StageCanvas({
         return;
       }
       if (alpha <= 0.01) return;
-      blitGlyph(target, `:${redMode ? 'r' : 'w'}`, x, y, dh, dh * CELL.colon, redMode, alpha, (g, ox, oy) =>
+      blitGlyph(target, `:${redMode ? 'r' : 'w'}`, x, y, dh, dh * CELL.colon, alpha, (g, ox, oy) =>
         shadeColon(g, ox, oy, dh, redMode, 1, false),
       );
     };
@@ -571,7 +579,9 @@ export function StageCanvas({
                 Math.cos(d * 0.47 - now * 0.0018) * 0.45,
             );
         const n = hash(Math.round(d / step) * 9.17 + 1.4);
-        const spikeH = (2.2 + n * 21 + wave * 16) * env * (dh / 72) * (redMode ? 1.2 : 1);
+        // the ruler is a waveform: let the song move it a little (low notes near the timer)
+        const m = musicBins ? musicBins[Math.min(musicBins.length - 1, Math.floor(Math.pow(u, 0.8) * 40))] / 255 : 0;
+        const spikeH = (2.2 + n * 21 + wave * 16 + m * m * 30) * env * (dh / 72) * (redMode ? 1.2 : 1);
         const a = (0.16 + env * 0.54) * breathe;
 
         ctx.fillStyle = `rgba(${ink},${a.toFixed(3)})`;
@@ -598,7 +608,7 @@ export function StageCanvas({
       ctx.globalCompositeOperation = 'lighter';
       for (const [dx, baseR] of stars) {
         const x = cx + dx;
-        const r = baseR * (0.9 + 0.1 * Math.sin(now * 0.0018 + dx * 0.03));
+        const r = baseR * (0.9 + 0.1 * Math.sin(now * 0.0018 + dx * 0.03)) * (1 + musicLevel * 0.3);
         ctx.drawImage(starGlow(ink), x - r * 2.8, cy - r * 2.8, r * 5.6, r * 5.6);
 
         ctx.fillStyle = 'rgba(255,255,255,0.95)';
@@ -678,6 +688,425 @@ export function StageCanvas({
         }
         ctx.globalAlpha = 1;
       }
+      ctx.restore();
+    };
+
+    /* ------------------------------------------------ PV 7.3 opening motifs */
+
+    /** Faint, rippling reflection of the timer under the horizon. Rebuilt only when the text changes. */
+    const reflection = document.createElement('canvas');
+    const reflCtx = reflection.getContext('2d');
+    let reflKey = '';
+    const drawReflection = (text: string, now: number, redMode: boolean, fade: number) => {
+      if (!reflCtx || fade <= 0.01) return;
+      const { originX, originY, totalW, dh, slots } = layout;
+      const squash = 0.42;
+      const rw = totalW + dh;
+      const rh = dh * squash;
+      const key = `${text}|${dh}|${dpr}|${redMode}|${originX}`;
+      if (key !== reflKey) {
+        reflKey = key;
+        reflection.width = Math.ceil(rw * dpr);
+        reflection.height = Math.ceil(rh * dpr);
+        // flipped and squashed: the bottom edge of the digits lands on the top of this canvas
+        reflCtx.setTransform(dpr, 0, 0, -dpr * squash, -(originX - dh / 2) * dpr, (originY + dh) * squash * dpr);
+        for (let i = 0; i < text.length; i++) {
+          const slot = slots[i];
+          if (!slot) continue;
+          if (text[i] === ':') paintColon(reflCtx, slot.x, originY, dh, redMode, 1);
+          else paintDigit(reflCtx, text[i], slot.x, originY, dh, redMode, 1, true);
+        }
+        reflCtx.setTransform(1, 0, 0, 1, 0, 0);
+        reflCtx.globalCompositeOperation = 'destination-in';
+        const grad = reflCtx.createLinearGradient(0, 0, 0, reflection.height);
+        grad.addColorStop(0, 'rgba(0,0,0,1)');
+        grad.addColorStop(1, 'rgba(0,0,0,0)');
+        reflCtx.fillStyle = grad;
+        reflCtx.fillRect(0, 0, reflection.width, reflection.height);
+        reflCtx.globalCompositeOperation = 'source-over';
+      }
+      const top = originY + dh * 1.06;
+      const strips = 10;
+      const t = reducedRef.current ? 0 : now * 0.0021;
+      ctx.save();
+      ctx.globalAlpha = 0.3 * fade;
+      for (let s = 0; s < strips; s++) {
+        const sy = (s / strips) * rh;
+        const off = Math.sin(t + s * 0.9) * dh * 0.035 * (0.3 + s / strips);
+        ctx.drawImage(
+          reflection,
+          0, Math.floor((sy * dpr)), reflection.width, Math.ceil((rh / strips) * dpr),
+          originX - dh / 2 + off, top + sy, rw, rh / strips,
+        );
+      }
+      ctx.restore();
+    };
+
+    /** Snowflake sprite: six arms with two pairs of branches each. */
+    const flakeSprite = (ink: string) =>
+      makeSprite(`k:${ink}`, 64, 64, (g) => {
+        g.translate(32, 32);
+        g.strokeStyle = `rgba(${ink},0.95)`;
+        g.lineWidth = 2.4;
+        g.lineCap = 'round';
+        g.shadowColor = `rgba(${ink},0.9)`;
+        g.shadowBlur = 6;
+        for (let k = 0; k < 6; k++) {
+          g.rotate(Math.PI / 3);
+          g.beginPath();
+          g.moveTo(0, 0);
+          g.lineTo(0, -24);
+          g.moveTo(0, -11);
+          g.lineTo(-6, -17);
+          g.moveTo(0, -11);
+          g.lineTo(6, -17);
+          g.moveTo(0, -18);
+          g.lineTo(-4, -22);
+          g.moveTo(0, -18);
+          g.lineTo(4, -22);
+          g.stroke();
+        }
+      });
+
+    /** Drifting snowflakes, twinkling four-point sparkles and falling sleet streaks. */
+    const drawFlurry = (now: number, redMode: boolean) => {
+      const ink = redMode ? '255,170,160' : '226,234,255';
+      const t = reducedRef.current ? 0 : now * 0.001;
+      const flake = flakeSprite(ink);
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+
+      const flakes = LOW_POWER ? 8 : 15;
+      for (let i = 0; i < flakes; i++) {
+        const speed = 0.012 + 0.02 * hash(i * 2.3);
+        const y = ((hash(i * 8.7) + t * speed) % 1.1) - 0.05;
+        const x = hash(i * 5.1) + Math.sin(t * 0.3 + i) * 0.015;
+        const r = 4 + 8 * hash(i * 2.9);
+        const a = (0.35 + 0.45 * hash(i * 6.6)) * (0.6 + 0.4 * Math.sin(t * 1.3 + i * 2.1));
+        ctx.save();
+        ctx.translate(x * w, y * h);
+        ctx.rotate(t * (0.2 + 0.3 * hash(i * 3.3)) + i);
+        ctx.globalAlpha = clamp(a, 0, 1);
+        ctx.drawImage(flake, -r, -r, r * 2, r * 2);
+        ctx.restore();
+      }
+
+      // sparkles that flare briefly, each on its own clock
+      const sparks = LOW_POWER ? 5 : 9;
+      for (let i = 0; i < sparks; i++) {
+        const clock = t * (0.18 + 0.12 * hash(i * 4.9)) + hash(i * 1.1);
+        const life = Math.floor(clock);
+        const flare = Math.pow(Math.sin(Math.PI * (clock - life)), 6);
+        if (flare < 0.02) continue;
+        const x = hash(i * 13.3 + life * 7.1) * w;
+        const y = hash(i * 29.7 + life * 3.9) * h;
+        const r = (3 + 5 * hash(i * 5.5 + life)) * flare;
+        ctx.globalAlpha = 1;
+        ctx.drawImage(starGlow(ink), x - r * 2.6, y - r * 2.6, r * 5.2, r * 5.2);
+        ctx.fillStyle = `rgba(255,255,255,${(0.9 * flare).toFixed(3)})`;
+        starPath(ctx, x, y, r, r, r, 0.1);
+        ctx.fill();
+      }
+
+      // short vertical sleet streaks, each pass at a new x
+      const streaks = LOW_POWER ? 6 : 12;
+      const line = fadeStrip(ink, 'line', [[0, 0], [0.5, 1], [1, 0]]);
+      for (let i = 0; i < streaks; i++) {
+        const pass = t * (0.25 + 0.2 * hash(i * 6.1)) + hash(i * 2.7);
+        const lap = Math.floor(pass);
+        const y = (pass - lap) * 1.3 - 0.15;
+        const x = hash(i * 17.9 + lap * 5.3) * w;
+        const len = 14 + 40 * hash(i * 3.9 + lap);
+        ctx.globalAlpha = 0.05 + 0.13 * hash(i * 8.2 + lap);
+        ctx.drawImage(line, x, y * h, hash(i) > 0.7 ? 2 : 1, len);
+      }
+      ctx.restore();
+    };
+
+    /**
+     * After zero (PV 7.3, 2:36): a small, sharp four-point star with long hairline flares in a
+     * cloudy blue nebula, brighter to its upper right, and a shooting star curving in now and then.
+     */
+    const nebulaSprite = () =>
+      makeSprite('n:nebula', 384, 256, (g) => {
+        // many soft puffs make a cloud rather than one round glow
+        for (let i = 0; i < 70; i++) {
+          const right = hash(i * 1.31) * hash(i * 2.9 + 1);
+          const x = 120 + right * 250 + (hash(i * 5.7) - 0.5) * 80;
+          const y = 128 - right * 70 + (hash(i * 8.1) - 0.5) * 150;
+          const r = 18 + 46 * hash(i * 3.3);
+          const c = hash(i * 6.1) < 0.35 ? '150,130,230' : hash(i * 7.3) < 0.5 ? '90,130,220' : '70,100,190';
+          const grad = g.createRadialGradient(x, y, 0, x, y, r);
+          grad.addColorStop(0, `rgba(${c},${(0.05 + 0.08 * right).toFixed(3)})`);
+          grad.addColorStop(1, `rgba(${c},0)`);
+          g.fillStyle = grad;
+          g.fillRect(x - r, y - r, r * 2, r * 2);
+        }
+      });
+
+    const drawLoneStar = (now: number, afterZeroSec: number) => {
+      const k = clamp((afterZeroSec - 6) / 3.5, 0, 1);
+      if (k <= 0) return;
+      const { cx, cy, dh } = layout;
+      const x = cx - camX * dh * 0.18;
+      const y = cy - dh * 2.55 - camY * dh * 0.1;
+      const shimmer = reducedRef.current ? 1 : 0.85 + 0.15 * Math.sin(now * 0.0031) * Math.sin(now * 0.0017);
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.globalAlpha = 0.9 * k;
+      const nw = w * 1.1;
+      const nh = nw * (256 / 384);
+      ctx.drawImage(nebulaSprite(), x - nw * 0.31, y - nh / 2, nw, nh);
+
+      // hairline flares: long and thin, the horizontal one longer
+      const line = fadeStrip('235,240,255', 'line', [[0, 0], [0.5, 1], [1, 0]]);
+      const fh = h * 0.42 * k * shimmer;
+      const fw = w * 0.5 * k * shimmer;
+      ctx.globalAlpha = 0.85 * k;
+      ctx.drawImage(line, x - 0.5, y - fh / 2, 1, fh);
+      ctx.drawImage(line, x - 1, y - fh * 0.12, 2, fh * 0.24);
+      ctx.save();
+      ctx.translate(x, y);
+      ctx.rotate(Math.PI / 2);
+      ctx.drawImage(line, -0.5, -fw / 2, 1, fw);
+      ctx.drawImage(line, -1, -fw * 0.1, 2, fw * 0.2);
+      ctx.restore();
+
+      const r = dh * 0.15 * k * shimmer;
+      ctx.globalAlpha = 1;
+      ctx.drawImage(starGlow('200,220,255'), x - r * 5, y - r * 5, r * 10, r * 10);
+      ctx.fillStyle = `rgba(255,255,255,${(0.95 * k).toFixed(3)})`;
+      starPath(ctx, x, y, r, r * 1.4, r * 1.4, 0.06);
+      ctx.fill();
+
+      // shooting star: a curved streak sweeping up from the lower left towards the star
+      if (!reducedRef.current) {
+        const period = 7;
+        const t = ((afterZeroSec - 6) % period) / 1.6;
+        if (t > 0 && t < 1) {
+          const sx = x - w * 0.38;
+          const sy = y + h * 0.42;
+          const head = 0.15 + t * 0.6;
+          const fade = Math.sin(Math.PI * t) * k;
+          const at = (u: number): [number, number] => {
+            // quadratic curve bending upwards
+            const qx = sx + (x - w * 0.06 - sx) * u;
+            const qy = sy + (y + h * 0.06 - sy) * u + Math.sin(Math.PI * u) * h * 0.06;
+            return [qx, qy];
+          };
+          for (let s = 0; s < 18; s++) {
+            const u0 = head - s * 0.018;
+            if (u0 < 0) break;
+            const [ax, ay] = at(u0);
+            const [bx, by] = at(Math.max(0, u0 - 0.018));
+            ctx.strokeStyle = `rgba(220,232,255,${(fade * 0.7 * (1 - s / 18)).toFixed(3)})`;
+            ctx.lineWidth = 2.6 * (1 - s / 18) + 0.4;
+            ctx.beginPath();
+            ctx.moveTo(ax, ay);
+            ctx.lineTo(bx, by);
+            ctx.stroke();
+          }
+        }
+      }
+      ctx.restore();
+    };
+
+    /**
+     * The PV 7.3 compass (4:51): a thick glowing band with a dashed inner edge, eight ice shards
+     * through it, an outer hairline with beads and a bright double ring round a glowing core.
+     * Painted once (glow included) and then only rotated and scaled.
+     */
+    let compassKey = '';
+    const compassSprite = () => {
+      const S = Math.round(Math.min(w, h) * 0.92);
+      const key = `c:${S}@${dpr}`;
+      if (key !== compassKey) {
+        for (const k of sprites.keys()) if (k.startsWith('c:')) sprites.delete(k);
+        compassKey = key;
+      }
+      return makeSprite(key, S * dpr, S * dpr, (g) => {
+        g.setTransform(dpr, 0, 0, dpr, S / 2 * dpr, S / 2 * dpr);
+        // the longest shards reach 1.12 R, plus their glow: keep all of it inside the sprite
+        const R = S * 0.42;
+        const blue = (a: number) => `rgba(120,180,255,${a})`;
+        const pale = (a: number) => `rgba(214,236,255,${a})`;
+        const ring = (r: number, width: number, style: string, dash: number[] = []) => {
+          g.setLineDash(dash);
+          g.lineWidth = width;
+          g.strokeStyle = style;
+          g.beginPath();
+          g.arc(0, 0, r, 0, Math.PI * 2);
+          g.stroke();
+        };
+        g.shadowColor = blue(0.95);
+        g.shadowBlur = S * 0.018;
+
+        // broken outermost arcs with tick marks, then the hairline with beads
+        g.setLineDash([]);
+        g.lineWidth = S * 0.003;
+        g.strokeStyle = blue(0.6);
+        for (let i = 0; i < 4; i++) {
+          const a0 = (i / 4) * Math.PI * 2 + 0.25;
+          g.beginPath();
+          g.arc(0, 0, R * 1.07, a0, a0 + Math.PI * 0.36);
+          g.stroke();
+        }
+        ring(R * 1.03, S * 0.006, blue(0.45), [S * 0.004, S * 0.03]);
+        ring(R, S * 0.003, pale(0.7));
+        g.fillStyle = pale(0.9);
+        for (let i = 0; i < 8; i++) {
+          const a = (i / 8) * Math.PI * 2 + Math.PI / 8;
+          g.beginPath();
+          g.arc(Math.cos(a) * R, Math.sin(a) * R, S * 0.006, 0, Math.PI * 2);
+          g.fill();
+        }
+
+        // the thick band, its bright edges and the dashed inner edge
+        ring(R * 0.78, S * 0.04, blue(0.42));
+        ring(R * 0.78 + S * 0.02, S * 0.004, pale(0.85));
+        ring(R * 0.78 - S * 0.02, S * 0.004, pale(0.85));
+        ring(R * 0.7, S * 0.012, blue(0.7), [S * 0.014, S * 0.009]);
+
+        // eight ice shards through the band, long on the diagonals
+        for (let i = 0; i < 8; i++) {
+          const long = i % 2 === 1;
+          const inner = R * (long ? 0.6 : 0.66);
+          const outer = R * (long ? 1.12 : 0.96);
+          const half = S * (long ? 0.022 : 0.016);
+          const mid = inner + (outer - inner) * 0.42;
+          g.save();
+          g.rotate((i / 8) * Math.PI * 2 - Math.PI / 2);
+          const grad = g.createLinearGradient(inner, 0, outer, 0);
+          grad.addColorStop(0, pale(0.95));
+          grad.addColorStop(0.5, blue(0.85));
+          grad.addColorStop(1, pale(0.9));
+          g.fillStyle = grad;
+          g.beginPath();
+          g.moveTo(inner, 0);
+          g.lineTo(mid, -half);
+          g.lineTo(outer, 0);
+          g.lineTo(mid, half);
+          g.closePath();
+          g.fill();
+          g.strokeStyle = pale(0.9);
+          g.lineWidth = S * 0.002;
+          g.stroke();
+          // small rose-gold gem where the shard crosses the band
+          const gem = S * 0.008;
+          const gx = R * 0.78;
+          g.fillStyle = 'rgba(255,190,220,0.95)';
+          g.beginPath();
+          g.moveTo(gx - gem * 1.4, 0);
+          g.lineTo(gx, -gem);
+          g.lineTo(gx + gem * 1.4, 0);
+          g.lineTo(gx, gem);
+          g.closePath();
+          g.fill();
+          g.restore();
+        }
+
+        // inner rings, a dashed one and a scatter of small stars
+        ring(R * 0.44, S * 0.004, pale(0.7));
+        ring(R * 0.4, S * 0.008, blue(0.6), [S * 0.006, S * 0.008]);
+        g.fillStyle = pale(0.95);
+        for (let i = 0; i < 10; i++) {
+          const a = (i / 10) * Math.PI * 2 + 0.3;
+          const r = R * (0.3 + 0.06 * hash(i * 2.7));
+          starPath(g, Math.cos(a) * r, Math.sin(a) * r, S * 0.006, S * 0.009, S * 0.009, 0.15);
+          g.fill();
+        }
+
+        // bright double ring and the glowing core
+        ring(R * 0.22, S * 0.009, pale(0.95));
+        ring(R * 0.18, S * 0.004, pale(0.8));
+        g.setLineDash([]);
+        g.shadowBlur = 0;
+        const core = g.createRadialGradient(0, 0, 0, 0, 0, R * 0.3);
+        core.addColorStop(0, 'rgba(255,255,255,0.85)');
+        core.addColorStop(0.35, 'rgba(190,170,255,0.45)');
+        core.addColorStop(1, 'rgba(110,150,255,0)');
+        g.fillStyle = core;
+        g.fillRect(-R * 0.3, -R * 0.3, R * 0.6, R * 0.6);
+      });
+    };
+
+    /**
+     * After zero: shooting stars spiral in from around the screen and sink into the compass band,
+     * each flashing as it arrives, as if the ring were gathering power. Stateless: every star
+     * runs on its own looping clock. Returns how much the ring should flare this frame.
+     */
+    const drawStarfall = (afterZeroSec: number): number => {
+      const k = clamp((afterZeroSec - 6.5) / 2, 0, 1);
+      if (k <= 0 || reducedRef.current) return 0;
+      const ox = layout.cx - camX * layout.dh * 0.12;
+      const oy = layout.cy - camY * layout.dh * 0.08;
+      // the compass band sits at 0.78 R, with R = 0.42 of the sprite (0.92 of the short side)
+      const band = Math.min(w, h) * 0.92 * 0.42 * 0.78;
+      const far = Math.hypot(w, h) * 0.55;
+      const travel = 1.5;
+      const count = LOW_POWER ? 3 : 7;
+      let charge = 0;
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.lineCap = 'round';
+      for (let i = 0; i < count; i++) {
+        const period = 3.4 + 2.2 * hash(i * 4.7);
+        const clock = afterZeroSec + hash(i * 9.1) * period;
+        const lap = Math.floor(clock / period);
+        const t = clock - lap * period;
+        // a fresh direction and swirl every lap
+        const a0 = hash(i * 13.7 + lap * 3.1) * Math.PI * 2;
+        const swirl = (hash(i * 2.3 + lap) < 0.5 ? -1 : 1) * (0.7 + 0.6 * hash(i * 5.9 + lap));
+        const ink = hash(i * 7.9) < 0.3 ? '190,230,255' : '226,236,255';
+        const at = (u: number): [number, number] => {
+          const r = far + (band - far) * (1 - Math.pow(1 - u, 1.6));
+          const a = a0 + swirl * u;
+          return [ox + Math.cos(a) * r, oy + Math.sin(a) * r];
+        };
+        if (t < travel) {
+          const head = t / travel;
+          for (let s = 0; s < 20; s++) {
+            const u0 = head - s * 0.016;
+            if (u0 < 0) break;
+            const [ax, ay] = at(u0);
+            const [bx, by] = at(Math.max(0, u0 - 0.016));
+            const fade = 1 - s / 20;
+            ctx.strokeStyle = `rgba(${ink},${(0.8 * k * fade * Math.min(1, head * 4)).toFixed(3)})`;
+            ctx.lineWidth = 2.4 * fade + 0.4;
+            ctx.beginPath();
+            ctx.moveTo(ax, ay);
+            ctx.lineTo(bx, by);
+            ctx.stroke();
+          }
+        } else if (t < travel + 0.35) {
+          // arrival: a quick flash where it sinks into the band
+          const f = 1 - (t - travel) / 0.35;
+          const [x, y] = at(1);
+          const r = layout.dh * 0.22 * (0.6 + 0.4 * f);
+          ctx.globalAlpha = f * k;
+          ctx.drawImage(starGlow('200,220,255'), x - r * 3, y - r * 3, r * 6, r * 6);
+          ctx.fillStyle = 'rgba(255,255,255,0.95)';
+          starPath(ctx, x, y, r * 0.5, r * 0.8, r * 0.8, 0.08);
+          ctx.fill();
+          ctx.globalAlpha = 1;
+          charge += f * 0.22 * k;
+        }
+      }
+      ctx.restore();
+      return Math.min(0.6, charge);
+    };
+
+    /** Draws the compass centred on the timer, turned by `turn`, at `scale` of its full size. */
+    const drawCompass = (alpha: number, turn: number, scale: number) => {
+      if (alpha <= 0.01) return;
+      const sprite = compassSprite();
+      const S = (sprite.width / dpr) * scale;
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.globalAlpha = clamp(alpha, 0, 1);
+      ctx.translate(layout.cx - camX * layout.dh * 0.12, layout.cy - camY * layout.dh * 0.08);
+      ctx.rotate(turn);
+      ctx.drawImage(sprite, -S / 2, -S / 2, S, S);
       ctx.restore();
     };
 
@@ -1069,6 +1498,9 @@ export function StageCanvas({
           lastDayStageId = curStage;
         }
         prevText = displayText;
+      } else if (forceNoTransitions) {
+        // e.g. the opening roll-down: land on the real time without a burst of slot transitions
+        prevText = displayText;
       }
 
       for (let i = 0; i < transitions.length; i++) {
@@ -1313,6 +1745,7 @@ export function StageCanvas({
         }
 
         ctx.restore();
+
       }
     };
 
@@ -1321,9 +1754,126 @@ export function StageCanvas({
     let raf = 0;
     let last = performance.now();
 
+    /**
+     * Zero switches everything to new artwork at once (red glyphs, compass, nebula, red snow…).
+     * Painting all of that on the zero frame stalls the climax, so in the last two minutes each
+     * piece is built ahead of time, one per idle moment.
+     */
+    let prewarmed = false;
+    let prewarmHandle = 0;
+    const scratch = document.createElement('canvas').getContext('2d');
+    const idleLater = (fn: () => void) =>
+      typeof window.requestIdleCallback === 'function'
+        ? window.requestIdleCallback(fn, { timeout: 400 })
+        : window.setTimeout(fn, 30);
+    const prewarmZero = () => {
+      const red = ['255,170,160', '255,96,82', '255,86,70'];
+      const steps: (() => void)[] = [
+        () => compassSprite(),
+        () => nebulaSprite(),
+        () => flakeSprite(red[0]),
+        () => {
+          for (const ink of [...red, '200,220,255']) starGlow(ink);
+          fadeStrip(red[0], 'line', [[0, 0], [0.5, 1], [1, 0]]);
+          fadeStrip(red[1], 'line', [[0, 0], [0.5, 1], [1, 0]]);
+          fadeStrip('235,240,255', 'line', [[0, 0], [0.5, 1], [1, 0]]);
+          fadeStrip(red[1], 'bar', [[0, 0], [0.28, 0.14], [0.5, 0.22], [0.74, 0.12], [1, 0]]);
+          fadeStrip('255,205,180', 'spec', [[0, 0], [1, 1]]);
+          fadeStrip('255,58,48', 'spec', [[0, 0], [1, 1]]);
+        },
+      ];
+      // red glyphs for 00:00:00:00 and the 88:88:88:88 flicker, one glyph per step
+      if (scratch) {
+        for (const ch of ['0', '8']) {
+          for (const dim of [true, false]) {
+            steps.push(() => {
+              scratch.setTransform(dpr, 0, 0, dpr, 0, 0);
+              paintDigit(scratch, ch, 0, 0, layout.dh, true, 1, dim);
+            });
+          }
+        }
+        steps.push(() => {
+          scratch.setTransform(dpr, 0, 0, dpr, 0, 0);
+          paintColon(scratch, 0, 0, layout.dh, true, 1);
+        });
+      }
+      const next = () => {
+        const step = steps.shift();
+        if (!step) return;
+        step();
+        prewarmHandle = idleLater(next);
+      };
+      prewarmHandle = idleLater(next);
+    };
+
+    const ROLL_SEC = 3.4;
+
+    /**
+     *     /**
+     * Timer during the opening roll-down, as in the PV (0:01-0:08): the horizon cuts the digits
+     * like a water surface, so only their top halves are real and the bottom halves are a
+     * rippling mirror of them. It starts out of focus, and now and then a frame ghosts sideways.
+     */
+    const drawRollTimer = (text: string, step: number, redMode: boolean, p: number) => {
+      if (layout.slots.length !== text.length) {
+        layout = computeLayout(w, h, text, dpr);
+        transitions = new Array(text.length).fill(null);
+      }
+      // the roll lands on the real time without a burst of slot transitions
+      prevText = text;
+      const { slots, originY, dh } = layout;
+      const midY = originY + dh * 0.5;
+      const focus = clamp(p / 0.14, 0, 1);
+      const ghost = hash(step * 5.31 + 0.7) < 0.12;
+      const paintAll = (offsetX: number, alpha: number) => {
+        for (let i = 0; i < text.length; i++) {
+          const slot = slots[i];
+          const ch = text[i];
+          if (!slot) continue;
+          const x = slot.x + offsetX;
+          // real top half
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(x - dh, originY - dh * 1.2, slot.w + dh * 2, midY - (originY - dh * 1.2));
+          ctx.clip();
+          if (ch === ':') paintColon(ctx, x, originY, dh, redMode, alpha);
+          else paintDigit(ctx, ch, x, originY, dh, redMode, alpha, true);
+          ctx.restore();
+          // mirrored bottom half, nudged sideways by the ripple
+          const ripple = Math.sin(step * 1.7 + i * 1.3) * dh * 0.05;
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(x - dh, midY, slot.w + dh * 2, dh * 1.4);
+          ctx.clip();
+          ctx.translate(ripple, midY * 2);
+          ctx.scale(1, -1);
+          if (ch === ':') paintColon(ctx, x, originY, dh, redMode, alpha * 0.85);
+          else paintDigit(ctx, ch, x, originY, dh, redMode, alpha * 0.85, true);
+          ctx.restore();
+        }
+      };
+      // out of focus at first (phones skip the blur filter)
+      if (focus < 1 && !LOW_POWER) ctx.filter = `blur(${((1 - focus) * dh * 0.12).toFixed(1)}px)`;
+      paintAll(0, 0.35 + 0.65 * focus);
+      if (ghost) paintAll(dh * 0.18, 0.4);
+      ctx.filter = 'none';
+    };
+    const DAY_MS = 86_400_000;
+    let rollFrom = -1;
+    let rollDays = 0;
+    let rollStep = -1;
+    const startRoll = (at: number, rem: number) => {
+      if (reducedRef.current || rem <= 2000) return;
+      rollFrom = at;
+      rollStep = -1;
+      // the PV counts down about 30 days, one per frame; the day field has only two digits
+      rollDays = Math.max(0, Math.min(28, 98 - Math.floor(rem / DAY_MS)));
+    };
+    if (revealedRef.current) startRoll(last, remainingMs());
+
     const frame = (now: number) => {
-      // phones: 30 frames a second is plenty and halves the work (and the heat)
-      if (LOW_POWER && now - last < 1000 / 30 - 3) {
+      // phones 30fps, everything else at most 60fps (144Hz monitors would otherwise draw 144)
+      if (now - last < (LOW_POWER ? 1000 / 30 : 1000 / 60) - 3) {
         raf = requestAnimationFrame(frame);
         return;
       }
@@ -1340,7 +1890,7 @@ export function StageCanvas({
       camX += (swayX - camX) * Math.min(1, dt * 2.5);
       camY += (swayY - camY) * Math.min(1, dt * 2.5);
       // every write restyles the whole stage, so phones skip changes too small to see
-      const step = LOW_POWER ? 0.02 : 0.001;
+      const step = LOW_POWER ? 0.02 : 0.004;
       if (Math.abs(camX - shownX) > step || Math.abs(camY - shownY) > step) {
         shownX = camX;
         shownY = camY;
@@ -1357,12 +1907,24 @@ export function StageCanvas({
           : (FORCED_DISSOLVE ?? dissolveLevel(remaining));
       const dissolve = Number.isFinite(rawDissolve) ? clamp(rawDissolve, 0, 1) : 0.9;
       const tension = tensionLevel(remaining);
+      musicBins = reducedRef.current ? null : sfx.getMusicSpectrum();
+      let loud = 0;
+      if (musicBins) {
+        for (let i = 0; i < 16; i++) loud += musicBins[i];
+        loud /= 16 * 255;
+      }
+      musicLevel += (loud - musicLevel) * Math.min(1, dt * 8);
+      if (!prewarmed && remaining > 0 && remaining < 120_000) {
+        prewarmed = true;
+        prewarmZero();
+      }
 
       const isRevealed = revealedRef.current;
       const justRevealed = isRevealed && !wasRevealed;
       wasRevealed = isRevealed;
       if (justRevealed) {
         nextSweepAt = now + sweepIntervalMs(tension, zero);
+        startRoll(now, remaining);
       }
 
       if (import.meta.env.DEV && !zero && remaining > 3500 && !climax.active && climax.done) {
@@ -1466,6 +2028,7 @@ export function StageCanvas({
           if (ce < 4.16) drawWhiteTearFlash(ctx, w, h, 1 - (ce - 4.0) / 0.16, 121, true);
         } else {
           climax.active = false;
+          climaxEndAt = now;
           scheduleGlitches(now, 1, true);
           nextSweepAt = now + sweepIntervalMs(1, true) * 0.6;
         }
@@ -1487,11 +2050,72 @@ export function StageCanvas({
       if (shakeX !== 0 || shakeY !== 0) ctx.translate(shakeX, shakeY);
 
       drawDepth(now, zero);
+      drawFlurry(now, zero);
       drawPillarsAndSpectrum(dt, now, tension, zero);
+      if (zero) {
+        // the compass settles in behind the timer once the climax is over, turning slowly
+        const settle = clamp((-remaining / 1000 - 4.6) / 2.5, 0, 1);
+        // it zooms in as it arrives, and each light sweep makes it flare
+        const rev = revealRef.current;
+        const flare = rev.active ? Math.sin(Math.PI * clamp(rev.elapsed / Math.max(0.05, rev.duration), 0, 1)) * 0.5 : 0;
+        // stars gathering into the ring brighten it as they land (additive, so draw order is free)
+        const charge = drawStarfall(-remaining / 1000);
+        // it also spins into place as it settles
+        const spinIn = Math.pow(1 - settle, 2) * 2.4;
+        drawCompass(settle * (0.4 + flare + charge), reducedRef.current ? 0 : now * 0.00006 + spinIn, 1 + (1 - settle) * 0.5);
+        drawLoneStar(now, -remaining / 1000);
+        // a soft dark plate behind the digits: the compass, relic and crystals all sit behind the
+        // timer after zero, and without it 00:00:00:00 drowns in them
+        const { cx: tx, cy: ty, totalW: tw, dh: th } = layout;
+        ctx.save();
+        ctx.translate(tx, ty);
+        ctx.scale(1, (th * 1.7) / (tw * 0.86));
+        const plate = ctx.createRadialGradient(0, 0, 0, 0, 0, tw * 0.86);
+        plate.addColorStop(0, 'rgba(5,3,8,0.92)');
+        plate.addColorStop(0.62, 'rgba(5,3,8,0.82)');
+        plate.addColorStop(1, 'rgba(5,3,8,0)');
+        ctx.globalAlpha = settle;
+        ctx.fillStyle = plate;
+        ctx.fillRect(-tw * 0.86, -tw * 0.86, tw * 1.72, tw * 1.72);
+        // and a low red glow right behind the digits so they read as lit
+        ctx.globalCompositeOperation = 'lighter';
+        const glow = ctx.createRadialGradient(0, 0, 0, 0, 0, tw * 0.6);
+        glow.addColorStop(0, 'rgba(255,60,48,0.2)');
+        glow.addColorStop(1, 'rgba(255,60,48,0)');
+        ctx.fillStyle = glow;
+        ctx.fillRect(-tw * 0.6, -tw * 0.6, tw * 1.2, tw * 1.2);
+        ctx.restore();
+      }
       drawRuler(now, zero);
 
-      const displayText = zero ? '00:00:00:00' : formatTimer(remaining);
-      drawTimer(displayText, dt, dissolve, zero);
+      // opening roll-down: the timer races from a larger value onto the real one, like the PV
+      let rolling = false;
+      let shownMs = remaining;
+      if (rollFrom >= 0) {
+        const p = (now - rollFrom) / 1000 / ROLL_SEC;
+        if (p >= 1 || zero) {
+          rollFrom = -1;
+        } else {
+          rolling = true;
+          // one day per step, landing on the real value a few steps before the end
+          const step = Math.floor(p * (rollDays + 4));
+          shownMs = remaining + Math.max(0, rollDays - step) * DAY_MS;
+          if (step !== rollStep) {
+            rollStep = step;
+            if (step % 3 === 0 && p < 0.85) sfx.playChaosMicroCut(step);
+          }
+        }
+      }
+      let displayText = zero ? '00:00:00:00' : formatTimer(shownMs);
+      if (rolling && (now - rollFrom) / 1000 / ROLL_SEC < 0.82) {
+        // days count down; hours, minutes and seconds flicker through random values
+        displayText = [...displayText]
+          .map((ch, i) => (i < 3 || ch === ':' ? ch : String(Math.floor(hash(i * 7.31 + rollStep * 3.7) * 10))))
+          .join('');
+      }
+      drawReflection(displayText, now, zero, rolling ? 0 : 1 - dissolve * 1.25);
+      if (rolling) drawRollTimer(displayText, rollStep, zero, (now - rollFrom) / 1000 / ROLL_SEC);
+      else drawTimer(displayText, dt, dissolve, zero);
 
       ctx.restore();
 
@@ -1557,6 +2181,16 @@ export function StageCanvas({
         }
       }
 
+      // after the climax the stage fades up from dark instead of appearing in one frame
+      if (climaxEndAt >= 0) {
+        const p = (now - climaxEndAt) / 700;
+        if (p >= 1) climaxEndAt = -1;
+        else {
+          ctx.fillStyle = `rgba(4,3,8,${(0.9 * Math.pow(1 - p, 1.6)).toFixed(3)})`;
+          ctx.fillRect(0, 0, w, h);
+        }
+      }
+
       raf = requestAnimationFrame(frame);
     };
 
@@ -1596,6 +2230,11 @@ export function StageCanvas({
       if (isTextTyping) {
         return;
       }
+      // R replays the opening roll-down
+      if (event.code === 'KeyR' && !event.ctrlKey && !event.metaKey) {
+        startRoll(performance.now(), remainingMs());
+        return;
+      }
       if (event.code === 'KeyG') {
         const isZero = remainingMs() <= 0;
         const order: ZoomPunchStyle[] = ['dark_zoom', 'invert_zoom', 'star_chaos', 'crimson_zoom'];
@@ -1620,6 +2259,8 @@ export function StageCanvas({
 
     return () => {
       cancelAnimationFrame(raf);
+      if (typeof window.cancelIdleCallback === 'function') window.cancelIdleCallback(prewarmHandle);
+      else window.clearTimeout(prewarmHandle);
       ro?.disconnect();
       window.removeEventListener('resize', onResize);
       document.removeEventListener('fullscreenchange', onResize);

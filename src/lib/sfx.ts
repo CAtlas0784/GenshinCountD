@@ -119,6 +119,9 @@ class SoundEngine {
   private sfxBus: GainNode | null = null;
   private bgmLevel: GainNode | null = null;
   private bgmAnalyser: AnalyserNode | null = null;
+  /** Full-range analyser on the music, for visuals that follow the song (not just the kick). */
+  private bgmSpectrum: AnalyserNode | null = null;
+  private spectrumBins: Uint8Array<ArrayBuffer> | null = null;
   private timeDomainBins: Float32Array<ArrayBuffer> | null = null;
   private bassAvg = 0;
   private prevSubEnergy = 0;
@@ -507,6 +510,12 @@ class SoundEngine {
       kickBand.connect(kickNorm);
       kickNorm.connect(bgmAnalyser);
       this.bgmAnalyser = bgmAnalyser;
+      const bgmSpectrum = ctx.createAnalyser();
+      bgmSpectrum.fftSize = 128;
+      bgmSpectrum.smoothingTimeConstant = 0.8;
+      bgmLevel.connect(bgmSpectrum);
+      this.bgmSpectrum = bgmSpectrum;
+      this.spectrumBins = new Uint8Array(new ArrayBuffer(bgmSpectrum.frequencyBinCount));
       this.timeDomainBins = new Float32Array(new ArrayBuffer(bgmAnalyser.fftSize * 4));
 
       const dry = ctx.createGain();
@@ -580,6 +589,18 @@ class SoundEngine {
 
   isReady(): boolean {
     return this.unlocked && this.ctx?.state === 'running';
+  }
+
+  /**
+   * The music's spectrum (64 bins, 0-255, low to high), or null while muted or silent.
+   * Read once per frame by the stage for its gentle music-following touches.
+   */
+  getMusicSpectrum(): Uint8Array | null {
+    const an = this.bgmSpectrum;
+    const bins = this.spectrumBins;
+    if (this.destroyed || this.muted || !an || !bins || this.ctx?.state !== 'running') return null;
+    an.getByteFrequencyData(bins);
+    return bins;
   }
 
   /** Dry 105Hz bandpass linear-RMS kick/drop onset detector (immune to reverb & sub-drone walls). */
@@ -805,6 +826,8 @@ class SoundEngine {
     this.sfxBus = null;
     this.bgmLevel = null;
     this.bgmAnalyser = null;
+    this.bgmSpectrum = null;
+    this.spectrumBins = null;
     this.timeDomainBins = null;
     this.transitionReverb = null;
     this.dry = null;
