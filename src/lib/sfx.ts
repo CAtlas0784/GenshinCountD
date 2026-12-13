@@ -6,6 +6,7 @@ import {
   HAS_CUSTOM_TIME,
   SHOW_STUDIO,
   TIME_SCALE,
+  remainingMs,
   type BgmPlayMode,
   type BgmStageId,
   type BgmTrackSettings,
@@ -22,7 +23,12 @@ import {
   type EffectiveTrackSettings,
   type ResolvedPlaylist,
 } from './bgm';
-import { getStageAnchorMs, resolveSyncedBgmTarget } from './bgmSync';
+import {
+  COUNTDOWN_HOUR_MS,
+  getStageAnchorMs,
+  hasInnerLoopBounds,
+  resolveSyncedBgmTarget,
+} from './bgmSync';
 import {
   getDevTargetOverrideMs,
   getEffectiveTargetMs,
@@ -52,11 +58,14 @@ interface BgmVoice {
   rate: number;
   singleLoop: boolean;
   looping: boolean;
+  startSec: number;
   loopStart: number;
   loopEnd: number;
   endSec: number;
   fadeOutSec: number;
   fadingOut: boolean;
+  cycleHourIndex: number | null;
+  exitingLoop: boolean;
   stopTimer: number | null;
 }
 
@@ -871,6 +880,43 @@ class SoundEngine {
     );
   }
 
+  private getCurrentCountdownHourIndex(): number {
+    return -Math.floor(remainingMs() / COUNTDOWN_HOUR_MS) || 0;
+  }
+
+  private isHourlyLoopExitEnabled(): boolean {
+    return (
+      BGM.loop &&
+      BGM.hourlyLoopExit &&
+      TIME_SCALE === 1 &&
+      this.studioPreviewStage === null &&
+      !this.manualStudioControl
+    );
+  }
+
+  private shouldExitSingleLoop(av: BgmVoice): boolean {
+    return Boolean(
+      av.singleLoop &&
+        !av.exitingLoop &&
+        !av.fadingOut &&
+        av.cycleHourIndex !== null &&
+        this.isHourlyLoopExitEnabled() &&
+        hasInnerLoopBounds(av) &&
+        this.getCurrentCountdownHourIndex() > av.cycleHourIndex,
+    );
+  }
+
+  private triggerVoiceLoopExit(av: BgmVoice) {
+    av.exitingLoop = true;
+    if (av.looping && this.ctx) {
+      const t = this.ctx.currentTime;
+      av.anchorTrackSec = this.getVoicePositionSec(av, t);
+      av.anchorCtxTime = t;
+      av.looping = false;
+      av.src.loop = false;
+    }
+  }
+
   private reconcileVoiceWithClock(av: BgmVoice, immediate = false) {
     const pl = this.stagePlaylist;
     if (!pl || !this.isClockSyncActive() || av.fadingOut) return;
@@ -878,8 +924,9 @@ class SoundEngine {
     const expected = resolveSyncedBgmTarget(pl, syncedNowMs(), targetMs, this.runtimeDurations);
     if (!expected || expected.inBridgeDelayMs > 0) return;
 
+    const voiceAgeSec = Math.max(0, (this.ctx?.currentTime ?? av.anchorCtxTime) - av.anchorCtxTime);
+
     if (expected.track.id !== av.track.id) {
-      const voiceAgeSec = Math.max(0, (this.ctx?.currentTime ?? av.anchorCtxTime) - av.anchorCtxTime);
       // Avoid reverting a crossfaded incoming track within +/-450ms of the sync seam.
       if (!immediate && voiceAgeSec < 0.45) return;
       this.cleanupVoice(this.activeVoice);
@@ -889,11 +936,34 @@ class SoundEngine {
       return;
     }
 
+    if (!immediate && voiceAgeSec < 0.45) return;
+
+    if (av.singleLoop) {
+      av.cycleHourIndex = expected.cycleHourIndex;
+      if (expected.exitingLoop && !av.exitingLoop) {
+        this.triggerVoiceLoopExit(av);
+      } else if (!expected.exitingLoop && av.exitingLoop) {
+        av.exitingLoop = false;
+        this.applyLiveSettingsToVoice(av, this.getEffectiveSettings(av.track));
+      }
+    }
+
     const pos = this.getVoicePositionSec(av);
     const driftSec = Math.abs(pos - expected.offsetSec);
     if (driftSec > 0.45 * av.rate && av.src.buffer) {
       const epoch = ++this.bgmEpoch;
-      this.startTrackFromBuffer(av.track, av.src.buffer, epoch, expected.offsetSec, true);
+      this.startTrackFromBuffer(
+        av.track,
+        av.src.buffer,
+        epoch,
+        expected.offsetSec,
+        true,
+        false,
+        {
+          cycleHourIndex: expected.cycleHourIndex,
+          exitingLoop: expected.exitingLoop,
+        },
+      );
     }
   }
 
@@ -1020,12 +1090,13 @@ class SoundEngine {
     const revTarget = settings.reverb * Math.max(0.15, this.targetBgmGain());
     voice.wetGain.gain.setTargetAtTime(revTarget, t, 0.03);
 
+    voice.startSec = bounds.startSec;
     voice.endSec = bounds.endSec;
     voice.loopStart = bounds.loopStart;
     voice.loopEnd = bounds.loopEnd;
     voice.fadeOutSec = settings.fadeOutSec;
 
-    const shouldNativeLoop = voice.singleLoop && settings.fadeOutSec <= 0.05;
+    const shouldNativeLoop = voice.singleLoop && !voice.exitingLoop && settings.fadeOutSec <= 0.05;
     if (voice.looping !== shouldNativeLoop) {
       voice.anchorTrackSec = this.getVoicePositionSec(voice, t);
       voice.anchorCtxTime = t;
@@ -1040,7 +1111,7 @@ class SoundEngine {
     // If user extends Fade-Out / End / Loop-B past current playhead while fading, cancel pending fade-out.
     if (voice.fadingOut && !voice.looping) {
       const boundary =
-        voice.singleLoop && voice.anchorTrackSec <= voice.loopEnd + 0.08
+        voice.singleLoop && !voice.exitingLoop && voice.anchorTrackSec <= voice.loopEnd + 0.08
           ? voice.loopEnd
           : voice.endSec;
       const effFadeOut = voice.singleLoop
@@ -1463,7 +1534,10 @@ class SoundEngine {
             }
             this.stageTrackOrder = fresh.trackOrder;
             this.stageTrackPos = fresh.trackIndex;
-            this.startTrackFromBuffer(track, buf, epoch, fresh.offsetSec, fadeMode);
+            this.startTrackFromBuffer(track, buf, epoch, fresh.offsetSec, fadeMode, false, {
+              cycleHourIndex: fresh.cycleHourIndex,
+              exitingLoop: fresh.exitingLoop,
+            });
             return;
           }
         }
@@ -1521,6 +1595,7 @@ class SoundEngine {
     explicitOffsetSec?: number,
     quickFade: boolean | 'seam' | { crossfadeSec: number } = false,
     preserveFading = false,
+    loopMeta?: { cycleHourIndex?: number | null; exitingLoop?: boolean },
   ) {
     if (this.destroyed || epoch !== this.bgmEpoch || this.muted || this.bgmPaused) return;
     if (BGM.startAfterIntro && !this.stageRevealed) return;
@@ -1591,7 +1666,13 @@ class SoundEngine {
     wetGain.connect(this.transitionReverb);
 
     const singleLoop = this.isSingleLoopMode();
-    const useNativeLoop = singleLoop && settings.fadeOutSec <= 0.05;
+    const exitingLoop = Boolean(singleLoop && loopMeta?.exitingLoop);
+    const cycleHourIndex = singleLoop
+      ? loopMeta?.cycleHourIndex !== undefined
+        ? loopMeta.cycleHourIndex
+        : this.getCurrentCountdownHourIndex()
+      : null;
+    const useNativeLoop = singleLoop && !exitingLoop && settings.fadeOutSec <= 0.05;
     if (useNativeLoop) {
       src.loop = true;
       src.loopStart = bounds.loopStart;
@@ -1630,11 +1711,14 @@ class SoundEngine {
       rate: settings.playbackRate,
       singleLoop,
       looping: useNativeLoop,
+      startSec: bounds.startSec,
       loopStart: bounds.loopStart,
       loopEnd: bounds.loopEnd,
       endSec: bounds.endSec,
       fadeOutSec: settings.fadeOutSec,
       fadingOut: false,
+      cycleHourIndex,
+      exitingLoop,
       stopTimer: null,
     };
 
@@ -1645,7 +1729,21 @@ class SoundEngine {
       this.activeVoice = null;
       if (voice.singleLoop && BGM.loop && !voice.looping) {
         const nextEpoch = ++this.bgmEpoch;
-        this.startTrackFromBuffer(track, buf, nextEpoch, voice.loopStart, false);
+        const restartFromBeginning = voice.exitingLoop;
+        this.startTrackFromBuffer(
+          track,
+          buf,
+          nextEpoch,
+          restartFromBeginning ? voice.startSec : voice.loopStart,
+          false,
+          false,
+          {
+            cycleHourIndex: restartFromBeginning
+              ? this.getCurrentCountdownHourIndex()
+              : voice.cycleHourIndex,
+            exitingLoop: false,
+          },
+        );
       } else if (!voice.singleLoop && BGM.loop) {
         this.advancePlaylistCursor(track.id);
         this.scheduleNextTrackPlayback(0);
@@ -1673,20 +1771,29 @@ class SoundEngine {
         this.maybePrewarmNextStageTrack();
       }
 
+      if (this.shouldExitSingleLoop(av)) {
+        this.triggerVoiceLoopExit(av);
+      }
+
       if (av.looping) return;
       const pos = this.getVoicePositionSec(av);
+      const exitingSingleLoop = av.singleLoop && av.exitingLoop;
       const boundary =
-        av.singleLoop && av.anchorTrackSec <= av.loopEnd + 0.08 ? av.loopEnd : av.endSec;
+        av.singleLoop && !exitingSingleLoop && av.anchorTrackSec <= av.loopEnd + 0.08
+          ? av.loopEnd
+          : av.endSec;
       const segStart = av.singleLoop
         ? av.anchorTrackSec <= av.loopStart + 0.08
           ? av.anchorTrackSec
           : av.loopStart
         : av.anchorTrackSec;
       const curSegReal = Math.max(0.05, (boundary - segStart) / av.rate);
-      const loopSpanReal = av.singleLoop
-        ? Math.max(0.05, (av.loopEnd - av.loopStart) / av.rate)
+      const nextSegReal = av.singleLoop
+        ? exitingSingleLoop
+          ? Math.max(0.05, (av.endSec - av.startSec) / av.rate)
+          : Math.max(0.05, (av.loopEnd - av.loopStart) / av.rate)
         : curSegReal;
-      const refReal = av.singleLoop ? Math.min(curSegReal, loopSpanReal) : curSegReal;
+      const refReal = av.singleLoop ? Math.min(curSegReal, nextSegReal) : curSegReal;
       const xfadeSec = BGM.loop
         ? resolveCrossfadeDurationSec(av.fadeOutSec, av.singleLoop, refReal)
         : av.fadeOutSec > 0.05
@@ -1702,13 +1809,22 @@ class SoundEngine {
           this.activeVoice = null;
           this.crossfadeOutVoice(av, overlapSec);
           const nextEpoch = ++this.bgmEpoch;
+          const restartFromBeginning = exitingSingleLoop;
+          const nextOffset = restartFromBeginning ? av.startSec : av.loopStart;
+          const nextCycleHour = restartFromBeginning
+            ? this.getCurrentCountdownHourIndex()
+            : av.cycleHourIndex;
           this.startTrackFromBuffer(
             track,
             buf,
             nextEpoch,
-            av.loopStart,
+            nextOffset,
             { crossfadeSec: overlapSec },
             true,
+            {
+              cycleHourIndex: nextCycleHour,
+              exitingLoop: false,
+            },
           );
           return;
         }
@@ -1757,7 +1873,21 @@ class SoundEngine {
           this.scheduleNextTrackPlayback(0);
         } else if (av.singleLoop && BGM.loop) {
           const nextEpoch = ++this.bgmEpoch;
-          this.startTrackFromBuffer(track, buf, nextEpoch, av.loopStart, false);
+          const restartFromBeginning = exitingSingleLoop;
+          this.startTrackFromBuffer(
+            track,
+            buf,
+            nextEpoch,
+            restartFromBeginning ? av.startSec : av.loopStart,
+            false,
+            false,
+            {
+              cycleHourIndex: restartFromBeginning
+                ? this.getCurrentCountdownHourIndex()
+                : av.cycleHourIndex,
+              exitingLoop: false,
+            },
+          );
         } else if (BGM.loop) {
           if (!av.fadingOut) this.advancePlaylistCursor(track.id);
           this.scheduleNextTrackPlayback(0);

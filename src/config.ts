@@ -146,6 +146,8 @@ export const BGM = {
   syncToClock: true,
   /** Loop single-track stages or wrap playlists seamlessly. */
   loop: true,
+  /** On each countdown hour rollover, let single-track A-B loops exit past loopEnd through the outro (`endSec`) and restart from `startSec`. */
+  hourlyLoopExit: true,
   /** Playback mode for fallback tracks placed directly in `src/audio/` root. */
   defaultMode: 'sequence' as BgmPlayMode,
   /** Loop start point in seconds inside single-track mode (0 = whole track). */

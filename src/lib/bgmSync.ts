@@ -8,6 +8,27 @@ import {
   type ResolvedPlaylist,
 } from './bgm';
 
+export const COUNTDOWN_HOUR_MS = 3_600_000;
+
+/**
+ * Monotonically increasing countdown-aligned hour bucket index.
+ * Increments by +1 at every exact hour rollover (`DD:HH:00:00 -> DD:(HH-1):59:59`,
+ * and every elapsed hour after zero).
+ */
+export function getCountdownHourIndex(nowMs: number, targetMs: number): number {
+  return -Math.floor((targetMs - nowMs) / COUNTDOWN_HOUR_MS) || 0;
+}
+
+/** True when a single-loop track has an inner A-B loop distinct from `[startSec, endSec]`. */
+export function hasInnerLoopBounds(bounds: {
+  startSec: number;
+  endSec: number;
+  loopStart: number;
+  loopEnd: number;
+}): boolean {
+  return bounds.loopStart > bounds.startSec + 0.05 || bounds.loopEnd < bounds.endSec - 0.05;
+}
+
 export interface SyncedBgmTarget {
   inBridgeDelayMs: number;
   track: BgmTrackInfo;
@@ -15,6 +36,8 @@ export interface SyncedBgmTarget {
   trackOrder: BgmTrackInfo[];
   offsetSec: number;
   isPass1: boolean;
+  cycleHourIndex: number;
+  exitingLoop: boolean;
 }
 
 function hashSeed(input: string, extra = 0): number {
@@ -93,6 +116,139 @@ export function resolveSyncedBgmTarget(
         trackOrder: order,
         offsetSec: bounds.startSec,
         isPass1: true,
+        cycleHourIndex: getCountdownHourIndex(anchorMs, targetMs),
+        exitingLoop: false,
+      };
+    }
+
+    if (BGM.loop && BGM.hourlyLoopExit && hasInnerLoopBounds(bounds)) {
+      const rate = settings.playbackRate;
+      const rawPass1LoopReal = Math.max(0.1, (bounds.loopEnd - bounds.startSec) / rate);
+      const rawLoopReal = Math.max(0.1, (bounds.loopEnd - bounds.loopStart) / rate);
+      const rawFullSongReal = Math.max(0.1, (bounds.endSec - bounds.startSec) / rate);
+      const rawLoopToEndReal = Math.max(0.1, (bounds.endSec - bounds.loopStart) / rate);
+
+      const loopXfadeSec = resolveCrossfadeDurationSec(
+        settings.fadeOutSec,
+        true,
+        Math.min(rawPass1LoopReal, rawLoopReal),
+      );
+      const pass1LoopStepMs = Math.max(100, (rawPass1LoopReal - loopXfadeSec) * 1000);
+      const loopStepMs = Math.max(100, (rawLoopReal - loopXfadeSec) * 1000);
+
+      const exitFromPass1XfadeSec = resolveCrossfadeDurationSec(
+        settings.fadeOutSec,
+        true,
+        rawFullSongReal,
+      );
+      const exitFromPass1StepMs = Math.max(100, (rawFullSongReal - exitFromPass1XfadeSec) * 1000);
+
+      const exitFromLoopXfadeSec = resolveCrossfadeDurationSec(
+        settings.fadeOutSec,
+        true,
+        Math.min(rawLoopToEndReal, rawFullSongReal),
+      );
+      const exitFromLoopStepMs = Math.max(100, (rawLoopToEndReal - exitFromLoopXfadeSec) * 1000);
+
+      const YEAR_HOURS = 8760;
+      const hoursSinceAnchor = Math.floor((nowMs - anchorMs) / COUNTDOWN_HOUR_MS);
+      let cycleStartMs =
+        hoursSinceAnchor >= YEAR_HOURS
+          ? anchorMs + Math.floor(hoursSinceAnchor / YEAR_HOURS) * YEAR_HOURS * COUNTDOWN_HOUR_MS
+          : anchorMs;
+
+      for (let iter = 0; iter < YEAR_HOURS + 4; iter++) {
+        const cycleHour = getCountdownHourIndex(cycleStartMs, targetMs);
+        const nextHourMs = targetMs + cycleHour * COUNTDOWN_HOUR_MS;
+        const pass1LoopTriggerMs = cycleStartMs + pass1LoopStepMs;
+
+        if (pass1LoopTriggerMs > nextHourMs) {
+          const exitPassEndMs = cycleStartMs + exitFromPass1StepMs;
+          if (nowMs < exitPassEndMs) {
+            return {
+              inBridgeDelayMs: 0,
+              track,
+              trackIndex: 0,
+              trackOrder: order,
+              offsetSec: Math.min(
+                bounds.endSec - 0.03,
+                bounds.startSec + ((nowMs - cycleStartMs) / 1000) * rate,
+              ),
+              isPass1: true,
+              cycleHourIndex: cycleHour,
+              exitingLoop: nowMs > nextHourMs,
+            };
+          }
+          cycleStartMs = exitPassEndMs;
+          continue;
+        }
+
+        if (nowMs < pass1LoopTriggerMs) {
+          return {
+            inBridgeDelayMs: 0,
+            track,
+            trackIndex: 0,
+            trackOrder: order,
+            offsetSec: Math.min(
+              bounds.loopEnd - 0.03,
+              bounds.startSec + ((nowMs - cycleStartMs) / 1000) * rate,
+            ),
+            isPass1: true,
+            cycleHourIndex: cycleHour,
+            exitingLoop: false,
+          };
+        }
+
+        const loopOriginMs = pass1LoopTriggerMs;
+        const kExit = Math.max(0, Math.floor((nextHourMs - loopOriginMs) / loopStepMs));
+        const exitPassStartMs = loopOriginMs + kExit * loopStepMs;
+
+        if (nowMs < exitPassStartMs) {
+          const intoLoopMs = (nowMs - loopOriginMs) % loopStepMs;
+          return {
+            inBridgeDelayMs: 0,
+            track,
+            trackIndex: 0,
+            trackOrder: order,
+            offsetSec: Math.min(
+              bounds.loopEnd - 0.03,
+              bounds.loopStart + (intoLoopMs / 1000) * rate,
+            ),
+            isPass1: false,
+            cycleHourIndex: cycleHour,
+            exitingLoop: false,
+          };
+        }
+
+        const exitPassEndMs = exitPassStartMs + exitFromLoopStepMs;
+        if (nowMs < exitPassEndMs) {
+          return {
+            inBridgeDelayMs: 0,
+            track,
+            trackIndex: 0,
+            trackOrder: order,
+            offsetSec: Math.min(
+              bounds.endSec - 0.03,
+              bounds.loopStart + ((nowMs - exitPassStartMs) / 1000) * rate,
+            ),
+            isPass1: false,
+            cycleHourIndex: cycleHour,
+            exitingLoop: nowMs > nextHourMs,
+          };
+        }
+
+        cycleStartMs = exitPassEndMs;
+      }
+
+      return {
+        inBridgeDelayMs: 0,
+        track,
+        trackIndex: 0,
+        trackOrder: order,
+        offsetSec: bounds.startSec,
+        isPass1: true,
+        cycleHourIndex: getCountdownHourIndex(nowMs, targetMs),
+        exitingLoop: false,
       };
     }
 
@@ -113,6 +269,8 @@ export function resolveSyncedBgmTarget(
         trackOrder: order,
         offsetSec: Math.min(boundary - 0.03, bounds.startSec + elapsedSec * settings.playbackRate),
         isPass1: true,
+        cycleHourIndex: getCountdownHourIndex(anchorMs, targetMs),
+        exitingLoop: false,
       };
     }
 
@@ -124,6 +282,8 @@ export function resolveSyncedBgmTarget(
       trackOrder: order,
       offsetSec: Math.min(boundary - 0.03, bounds.loopStart + intoLoop * settings.playbackRate),
       isPass1: false,
+      cycleHourIndex: getCountdownHourIndex(anchorMs, targetMs),
+      exitingLoop: false,
     };
   }
 
@@ -159,6 +319,8 @@ export function resolveSyncedBgmTarget(
       trackOrder: firstOrder,
       offsetSec: firstMeta.bounds.startSec,
       isPass1: true,
+      cycleHourIndex: getCountdownHourIndex(nowMs, targetMs),
+      exitingLoop: false,
     };
   }
 
@@ -183,6 +345,8 @@ export function resolveSyncedBgmTarget(
         trackOrder,
         offsetSec,
         isPass1: true,
+        cycleHourIndex: getCountdownHourIndex(nowMs, targetMs),
+        exitingLoop: false,
       };
     }
     posInCycle -= meta.stepReal;
@@ -197,5 +361,7 @@ export function resolveSyncedBgmTarget(
     trackOrder,
     offsetSec: fbMeta.bounds.startSec,
     isPass1: true,
+    cycleHourIndex: getCountdownHourIndex(nowMs, targetMs),
+    exitingLoop: false,
   };
 }
