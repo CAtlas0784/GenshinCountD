@@ -147,6 +147,8 @@ class SoundEngine {
   private tockBufs: AudioBuffer[] = [];
   private noiseBuf: AudioBuffer | null = null;
   private bgmCache = new Map<string, AudioBuffer>();
+  private bgmInFlight = new Map<string, Promise<AudioBuffer | null>>();
+  private prewarmRetryAt = new Map<string, number>();
   private runtimeDurations = new Map<string, number>();
   private waveformCache = new Map<string, number[]>();
   private studioOverrides = new Map<string, BgmTrackSettings>();
@@ -828,6 +830,8 @@ class SoundEngine {
     this.patchBroadcastTimers.clear();
     this.listeners.clear();
     this.bgmCache.clear();
+    this.bgmInFlight.clear();
+    this.prewarmRetryAt.clear();
     this.waveformCache.clear();
     const ctx = this.ctx;
     this.ctx = null;
@@ -1432,6 +1436,43 @@ class SoundEngine {
     return norm;
   }
 
+  private evictBgmCacheIfNeeded(incomingUrl: string) {
+    const maxEntries =
+      typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse)').matches ? 3 : 4;
+    if (this.bgmCache.size < maxEntries) return;
+
+    const protectedUrls = new Set<string>([incomingUrl]);
+    if (this.activeVoice?.url) protectedUrls.add(this.activeVoice.url);
+    for (const fv of this.fadingVoices) {
+      if (fv.url) protectedUrls.add(fv.url);
+    }
+    if (this.currentTrackMeta?.url) protectedUrls.add(this.currentTrackMeta.url);
+    const nextTrack = this.peekNextTrack();
+    if (nextTrack?.url) protectedUrls.add(nextTrack.url);
+
+    while (this.bgmCache.size >= maxEntries) {
+      let evictKey: string | null = null;
+      for (const k of this.bgmCache.keys()) {
+        if (!protectedUrls.has(k)) {
+          evictKey = k;
+          break;
+        }
+      }
+      if (!evictKey) {
+        if (this.bgmCache.size >= maxEntries + 1) {
+          for (const k of this.bgmCache.keys()) {
+            if (k !== incomingUrl) {
+              evictKey = k;
+              break;
+            }
+          }
+        }
+        if (!evictKey) break;
+      }
+      this.bgmCache.delete(evictKey);
+    }
+  }
+
   private async fetchAndDecodeTrack(url: string): Promise<AudioBuffer | null> {
     const cached = this.bgmCache.get(url);
     if (cached) {
@@ -1440,23 +1481,97 @@ class SoundEngine {
       return cached;
     }
 
+    const inFlight = this.bgmInFlight.get(url);
+    if (inFlight) return inFlight;
+
     const ctx = this.ensureContext();
     if (!ctx) return null;
 
-    try {
-      const res = await fetch(url);
-      if (!res.ok) return null;
-      const arr = await res.arrayBuffer();
-      const decoded = await ctx.decodeAudioData(arr);
-      if (this.bgmCache.size >= 3) {
-        const oldestKey = this.bgmCache.keys().next().value;
-        if (oldestKey) this.bgmCache.delete(oldestKey);
+    const job = (async (): Promise<AudioBuffer | null> => {
+      try {
+        const res = await fetch(url, { cache: 'default' });
+        if (!res.ok || this.destroyed) return null;
+        const arr = await res.arrayBuffer();
+        if (this.destroyed) return null;
+        const decoded = await ctx.decodeAudioData(arr);
+        if (this.destroyed) return null;
+        this.evictBgmCacheIfNeeded(url);
+        this.bgmCache.set(url, decoded);
+        return decoded;
+      } catch {
+        return null;
       }
-      this.bgmCache.set(url, decoded);
-      this.computeWaveformPeaks(url, decoded);
-      return decoded;
-    } catch {
-      return null;
+    })();
+
+    this.bgmInFlight.set(url, job);
+    void job.finally(() => {
+      if (this.bgmInFlight.get(url) === job) {
+        this.bgmInFlight.delete(url);
+      }
+    });
+    return job;
+  }
+
+  private prewarmTrackUrl(track: BgmTrackInfo, onDone?: (ok: boolean) => void) {
+    if (
+      this.destroyed ||
+      this.muted ||
+      this.bgmCache.has(track.url) ||
+      this.bgmInFlight.has(track.url)
+    ) {
+      if (this.bgmCache.has(track.url)) onDone?.(true);
+      return;
+    }
+    const retryAt = this.prewarmRetryAt.get(track.url) ?? 0;
+    if (performance.now() < retryAt) return;
+
+    void this.fetchAndDecodeTrack(track.url).then((buf) => {
+      if (this.destroyed) return;
+      if (buf) {
+        this.runtimeDurations.set(track.id, buf.duration);
+        this.prewarmRetryAt.delete(track.url);
+        onDone?.(true);
+      } else {
+        this.prewarmRetryAt.set(track.url, performance.now() + 5_000);
+        onDone?.(false);
+      }
+    });
+  }
+
+  private resolveUpcomingTrackInStage(av?: BgmVoice | null): BgmTrackInfo | null {
+    if (this.isSingleLoopMode() || this.stageTrackOrder.length <= 1) return null;
+    if (
+      this.isClockSyncActive() &&
+      this.stagePlaylist?.mode === 'shuffle' &&
+      this.stageTrackPos >= this.stageTrackOrder.length - 1 &&
+      av
+    ) {
+      const pos = this.getVoicePositionSec(av);
+      const leftMs = Math.max(0, ((av.endSec - pos) / av.rate) * 1000);
+      const future = resolveSyncedBgmTarget(
+        this.stagePlaylist,
+        syncedNowMs() + leftMs + 250,
+        getEffectiveTargetMs(DEFAULT_TARGET_MS),
+        this.runtimeDurations,
+      );
+      if (future?.track) return future.track;
+    }
+    return this.peekNextTrack();
+  }
+
+  private maybePrewarmUpcomingTrack(av: BgmVoice) {
+    if (this.destroyed || av.singleLoop || !BGM.loop || this.muted || this.bgmPaused) return;
+    const pos = this.getVoicePositionSec(av);
+    const realLeft = Math.max(0, (av.endSec - pos) / av.rate);
+    const leadSec = Math.max(
+      BGM.prewarmTrackLeadSec,
+      (av.fadeOutSec > 0.05 ? av.fadeOutSec : BGM.trackFadeSec) + 4,
+    );
+    if (realLeft <= leadSec) {
+      const upcoming = this.resolveUpcomingTrackInStage(av);
+      if (upcoming && upcoming.url !== av.url) {
+        this.prewarmTrackUrl(upcoming);
+      }
     }
   }
 
@@ -1513,6 +1628,8 @@ class SoundEngine {
       this.notify();
       if (this.bgmPaused) return;
 
+      this.maybePrewarmNextStageTrack();
+
       const launchAligned = () => {
         if (epoch !== this.bgmEpoch || this.bgmPaused || this.muted) return;
         const fadeMode: boolean | 'seam' = seamEntry ? 'seam' : false;
@@ -1558,6 +1675,7 @@ class SoundEngine {
 
   private maybePrewarmNextStageTrack() {
     if (
+      this.destroyed ||
       this.muted ||
       this.bgmPaused ||
       this.studioPreviewStage !== null ||
@@ -1572,20 +1690,38 @@ class SoundEngine {
     if (ruleIdx < 0 || ruleIdx + 1 >= BGM_STAGES.length) return;
     const curRule = BGM_STAGES[ruleIdx];
     const nextRule = BGM_STAGES[ruleIdx + 1];
-    const targetMs = getEffectiveTargetMs(DEFAULT_TARGET_MS);
-    const boundaryMs = targetMs - Math.max(0, curRule.minHours) * 3_600_000;
-    const msToBoundary = boundaryMs - syncedNowMs();
-    if (msToBoundary <= 0 || msToBoundary > 18_000) return;
+    const leadMs = Math.max(18_000, BGM.prewarmStageLeadSec * 1000);
+    const msToBoundary = remainingMs() - Math.max(0, curRule.minHours) * 3_600_000;
+    if (msToBoundary > leadMs) {
+      if (this.prewarmedStageId === nextRule.id) this.prewarmedStageId = null;
+      return;
+    }
+    if (msToBoundary <= 0) return;
     if (this.prewarmedStageId === nextRule.id) return;
 
     const nextPl = resolveStagePlaylist(nextRule.id);
     if (!nextPl || nextPl.tracks.length === 0) return;
-    const anchorMs = getStageAnchorMs(nextRule.id, targetMs);
-    const preview = resolveSyncedBgmTarget(nextPl, anchorMs + 40, targetMs, this.runtimeDurations);
-    const targetTrack = preview?.track ?? nextPl.tracks[0];
+    let targetTrack = nextPl.tracks[0];
+    if (this.isClockSyncActive()) {
+      const targetMs = getEffectiveTargetMs(DEFAULT_TARGET_MS);
+      const anchorMs = getStageAnchorMs(nextRule.id, targetMs);
+      const preview = resolveSyncedBgmTarget(nextPl, anchorMs + 40, targetMs, this.runtimeDurations);
+      if (preview?.track) targetTrack = preview.track;
+    }
     if (!targetTrack) return;
-    this.prewarmedStageId = nextRule.id;
-    void this.fetchAndDecodeTrack(targetTrack.url);
+
+    if (this.bgmCache.has(targetTrack.url)) {
+      this.prewarmedStageId = nextRule.id;
+      return;
+    }
+
+    this.prewarmTrackUrl(targetTrack, (ok) => {
+      if (ok) {
+        this.prewarmedStageId = nextRule.id;
+      } else if (this.prewarmedStageId === nextRule.id) {
+        this.prewarmedStageId = null;
+      }
+    });
   }
 
   private startTrackFromBuffer(
@@ -1679,17 +1815,22 @@ class SoundEngine {
       src.loopEnd = bounds.loopEnd;
     } else {
       src.loop = false;
-      const nextTrack = singleLoop ? null : this.peekNextTrack();
-      if (nextTrack && buf.duration > 4) {
+      const nextTrack = singleLoop ? null : this.resolveUpcomingTrackInStage();
+      if (nextTrack && nextTrack.url !== track.url && buf.duration > 4) {
         const realLeft = Math.max(0, (bounds.endSec - startOffset) / settings.playbackRate);
         const leadSec = Math.max(
-          3.5,
-          (settings.fadeOutSec > 0.05 ? settings.fadeOutSec : BGM.trackFadeSec) + 2.5,
+          BGM.prewarmTrackLeadSec,
+          (settings.fadeOutSec > 0.05 ? settings.fadeOutSec : BGM.trackFadeSec) + 4,
         );
-        if (realLeft > leadSec) {
+        if (realLeft <= leadSec) {
+          this.prewarmTrackUrl(nextTrack);
+        } else {
           this.bgmPrewarmTimer = window.setTimeout(() => {
             this.bgmPrewarmTimer = null;
-            if (epoch === this.bgmEpoch) void this.fetchAndDecodeTrack(nextTrack.url);
+            if (epoch === this.bgmEpoch && !this.destroyed) {
+              const upcoming = this.resolveUpcomingTrackInStage(this.activeVoice) ?? nextTrack;
+              if (upcoming.url !== track.url) this.prewarmTrackUrl(upcoming);
+            }
           }, (realLeft - leadSec) * 1000);
         }
       }
@@ -1755,6 +1896,7 @@ class SoundEngine {
     this.activeVoice = voice;
     this.currentTrackMeta = track;
     src.start(t, startOffset);
+    this.maybePrewarmNextStageTrack();
 
     this.bgmMonitorTimer = window.setInterval(() => {
       const av = this.activeVoice;
@@ -1764,10 +1906,13 @@ class SoundEngine {
       }
 
       const nowPerf = performance.now();
-      if (this.isClockSyncActive() && !av.fadingOut && nowPerf - this.lastSyncCheckAt >= 1500) {
+      if (!av.fadingOut && nowPerf - this.lastSyncCheckAt >= 1500) {
         this.lastSyncCheckAt = nowPerf;
-        this.reconcileVoiceWithClock(av);
-        if (this.activeVoice !== av) return;
+        if (this.isClockSyncActive()) {
+          this.reconcileVoiceWithClock(av);
+          if (this.activeVoice !== av) return;
+        }
+        this.maybePrewarmUpcomingTrack(av);
         this.maybePrewarmNextStageTrack();
       }
 
@@ -2043,6 +2188,7 @@ class SoundEngine {
     const nextStage = resolveBgmStageId(nextRemaining, nextRemaining <= 0);
     const justCrossedZero = prevEffectiveStage !== 'zero' && nextStage === 'zero';
     this.timelineStageId = nextStage;
+    this.prewarmedStageId = null;
 
     if (prevEffectiveStage !== nextStage || !this.stagePlaylist) {
       this.applyStageSelection(nextStage, justCrossedZero, false);
@@ -2055,9 +2201,13 @@ class SoundEngine {
         );
       }
       this.reconcileVoiceWithClock(this.activeVoice, true);
+      if (this.activeVoice) {
+        this.maybePrewarmUpcomingTrack(this.activeVoice);
+      }
     } else if (this.bgmDropTimer === null) {
       this.maybeStartBgm();
     }
+    this.maybePrewarmNextStageTrack();
 
     this.notify();
     if (broadcast) {
